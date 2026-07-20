@@ -20,19 +20,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust-checks:
-    name: Rust Check | ${{ matrix.action.command }}
+  # Build and lint each sensor backend independently. The sensor features are
+  # mutually exclusive, so they cannot be built together (no `--all-features`).
+  build-clippy:
+    name: ${{ matrix.action.command }} | ${{ matrix.sensor }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
+        sensor:
+          - sensor-hx711
+          - sensor-nau7802
+          - sensor-ads1220
         action:
           - command: build
             args: --release
-          - command: fmt
-            args: --all -- --check
           - command: clippy
-            args: --all-features --workspace -- -D warnings
+            args: -- -D warnings
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,8 +45,26 @@ jobs:
         with:
           target: riscv32imc-unknown-none-elf
           toolchain: nightly
-          components: rust-src, rustfmt, clippy
+          components: rust-src, clippy
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
       - name: Run command
-        run: cargo +nightly ${{ matrix.action.command }} ${{ matrix.action.args }}
+        run: >-
+          cargo +nightly ${{ matrix.action.command }}
+          --no-default-features --features ${{ matrix.sensor }}
+          ${{ matrix.action.args }}
+
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          target: riscv32imc-unknown-none-elf
+          toolchain: nightly
+          components: rust-src, rustfmt
+      - name: Check formatting
+        run: cargo +nightly fmt --all -- --check

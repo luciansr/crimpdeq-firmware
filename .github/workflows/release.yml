@@ -10,9 +10,17 @@ env:
 
 jobs:
   publish-release:
-    name: Generating binary
+    name: Binary | ${{ matrix.sensor }}
     permissions: write-all
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # One firmware image per supported load-cell ADC.
+        sensor:
+          - hx711
+          - nau7802
+          - ads1220
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,27 +39,27 @@ jobs:
           chmod u+x "${HOME}/.cargo/bin/espflash"
 
       - name: Cargo build
-        run: cargo build --release
+        run: cargo build --release --no-default-features --features sensor-${{ matrix.sensor }}
       - name: Generate binary
         run: |
-          ${HOME}/.cargo/bin/espflash save-image --chip esp32c3 target/riscv32imc-unknown-none-elf/release/crimpdeq crimpdeq.bin
-          ${HOME}/.cargo/bin/espflash save-image --chip esp32c3 target/riscv32imc-unknown-none-elf/release/crimpdeq crimpdeq-merged.bin --merge
+          ${HOME}/.cargo/bin/espflash save-image --chip esp32c3 target/riscv32imc-unknown-none-elf/release/crimpdeq crimpdeq-${{ matrix.sensor }}.bin
+          ${HOME}/.cargo/bin/espflash save-image --chip esp32c3 target/riscv32imc-unknown-none-elf/release/crimpdeq crimpdeq-${{ matrix.sensor }}-merged.bin --merge
 
       - name: Compress (Unix)
         run: |
-          zip -j crimpdeq.zip crimpdeq.bin
-          zip -j crimpdeq-merged.zip crimpdeq-merged.bin
+          zip -j crimpdeq-${{ matrix.sensor }}.zip crimpdeq-${{ matrix.sensor }}.bin
+          zip -j crimpdeq-${{ matrix.sensor }}-merged.zip crimpdeq-${{ matrix.sensor }}-merged.bin
       - name: Upload compressed artifact
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: crimpdeq*.zip
+          file: crimpdeq-${{ matrix.sensor }}*.zip
           tag: ${{ github.ref }}
           file_glob: true
       - name: Upload binary artifact
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: crimpdeq*.bin
+          file: crimpdeq-${{ matrix.sensor }}*.bin
           tag: ${{ github.ref }}
           file_glob: true

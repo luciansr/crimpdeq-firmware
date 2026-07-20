@@ -5,6 +5,18 @@ license = "MIT OR Apache-2.0"
 name    = "crimpdeq"
 version = "0.3.1"
 
+[features]
+# Exactly one sensor backend must be enabled. Each backend targets a
+# different load-cell ADC and uses a different peripheral (bit-banged GPIO,
+# I2C or SPI), so they are mutually exclusive by design.
+default = ["sensor-hx711"]
+# HX711 24-bit ADC driven over a bit-banged two-wire interface.
+sensor-hx711 = []
+# NAU7802 24-bit ADC over I2C.
+sensor-nau7802 = []
+# ADS1220 24-bit ADC over SPI.
+sensor-ads1220 = []
+
 [dependencies]
 arrayvec = { version = "0.7.6", default-features = false }
 bt-hci = { version = "0.8.1", features = ["defmt"] }
@@ -15,6 +27,7 @@ embassy-futures = { version = "0.1.2", features = ["defmt"] }
 embassy-sync = { version = "0.7.2", features = ["defmt"] }
 embassy-time = { version = "0.5.1", features = ["defmt"] }
 embedded-hal = "1.0.0"
+embedded-hal-async = "1.0.0"
 embedded-storage = "0.3.1"
 esp-alloc = { version = "0.10.0", features = ["defmt"] }
 esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32c3"] }
