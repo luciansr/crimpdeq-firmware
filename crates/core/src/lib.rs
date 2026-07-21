@@ -9,3 +9,7 @@
 
 pub mod battery;
 pub mod calibration;
+pub mod sensor;
+
+#[cfg(test)]
+pub(crate) mod test_util;

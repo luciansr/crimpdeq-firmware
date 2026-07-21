@@ -13,8 +13,8 @@ const DATA_POINT_COMMAND_CHANNEL_SIZE: usize = 80;
 /// Channel used to send data points
 pub type DataPointChannel = Channel<NoopRawMutex, DataPoint, DATA_POINT_COMMAND_CHANNEL_SIZE>;
 
-/// Number of samples packed into each BLE measurement packet.
-pub const SAMPLES_PER_PACKET: usize = 5;
+/// Number of samples packed into each BLE measurement packet (sensor-dependent).
+pub use crate::sensor::SAMPLES_PER_PACKET;
 /// Size in bytes of one packed weight measurement (f32 weight + u32 timestamp).
 const WEIGHT_MEASUREMENT_SIZE: usize = 8;
 /// Maximum size of the payload written to the Control Point characteristic.

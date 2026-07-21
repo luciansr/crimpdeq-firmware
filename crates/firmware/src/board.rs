@@ -5,9 +5,10 @@
 //! changes which GPIOs the firmware reaches for; the rest of the firmware is
 //! board-agnostic.
 //!
-//! Both boards expect the same HX711 wiring (clock on GPIO5, data on GPIO4) and
-//! the same battery voltage divider (`R1 = 33 kΩ`, `R2 = 10 kΩ`, see
-//! [`crimpdeq_core::battery`]). Only the ADC pin the divider feeds differs.
+//! Only the battery ADC pin differs between the supported boards. The HX711 and
+//! I2C pins are the same on both, so they are named once (gated by the sensor
+//! that uses them) rather than per board. Each pin macro is gated by its
+//! consumer's feature so unused wiring never triggers dead-code warnings.
 
 // Exactly one board must be selected.
 #[cfg(all(feature = "board-esp32c3-devkit", feature = "board-xiao-esp32c3"))]
@@ -17,60 +18,69 @@ compile_error!(
 #[cfg(not(any(feature = "board-esp32c3-devkit", feature = "board-xiao-esp32c3")))]
 compile_error!("Select a board-* feature (board-esp32c3-devkit or board-xiao-esp32c3)");
 
-/// ESP32-C3 DevKit — the original Crimpdeq wiring.
+/// ESP32-C3 DevKit — the original Crimpdeq wiring (battery divider on GPIO1).
 #[cfg(feature = "board-esp32c3-devkit")]
 mod selected {
     /// The ADC1 GPIO the battery voltage divider is wired to (DevKit: GPIO1).
     pub type BatteryGpio<'d> = esp_hal::peripherals::GPIO1<'d>;
 
-    macro_rules! hx711_clock_pin {
-        ($p:expr) => {
-            $p.GPIO5
-        };
-    }
-    macro_rules! hx711_data_pin {
-        ($p:expr) => {
-            $p.GPIO4
-        };
-    }
     macro_rules! battery_gpio {
         ($p:expr) => {
             $p.GPIO1
         };
     }
     pub(crate) use battery_gpio;
-    pub(crate) use hx711_clock_pin;
-    pub(crate) use hx711_data_pin;
 }
 
 /// Seeed Studio XIAO ESP32-C3.
 ///
 /// GPIO1 is not broken out on the XIAO, so the battery divider moves to A1
-/// (GPIO3, an ADC1 channel). Wire the HX711 to D2/D3 (GPIO4/GPIO5).
+/// (GPIO3, an ADC1 channel).
 #[cfg(feature = "board-xiao-esp32c3")]
 mod selected {
     /// The ADC1 GPIO the battery voltage divider is wired to (XIAO: A1 / GPIO3).
     pub type BatteryGpio<'d> = esp_hal::peripherals::GPIO3<'d>;
 
-    macro_rules! hx711_clock_pin {
-        ($p:expr) => {
-            $p.GPIO5
-        };
-    }
-    macro_rules! hx711_data_pin {
-        ($p:expr) => {
-            $p.GPIO4
-        };
-    }
     macro_rules! battery_gpio {
         ($p:expr) => {
             $p.GPIO3
         };
     }
     pub(crate) use battery_gpio;
-    pub(crate) use hx711_clock_pin;
-    pub(crate) use hx711_data_pin;
 }
 
 pub use selected::BatteryGpio;
-pub(crate) use selected::{battery_gpio, hx711_clock_pin, hx711_data_pin};
+pub(crate) use selected::battery_gpio;
+
+// HX711 bit-bang pins (clock on GPIO5, data on GPIO4). Same on both boards.
+#[cfg(feature = "sensor-hx711")]
+macro_rules! hx711_clock_pin {
+    ($p:expr) => {
+        $p.GPIO5
+    };
+}
+#[cfg(feature = "sensor-hx711")]
+macro_rules! hx711_data_pin {
+    ($p:expr) => {
+        $p.GPIO4
+    };
+}
+#[cfg(feature = "sensor-hx711")]
+pub(crate) use {hx711_clock_pin, hx711_data_pin};
+
+// I2C bus pins for register-based sensors (NAU7802): GPIO6/GPIO7 (the XIAO's
+// D4/D5). Same on both boards.
+#[cfg(feature = "sensor-nau7802")]
+macro_rules! i2c_sda {
+    ($p:expr) => {
+        $p.GPIO6
+    };
+}
+#[cfg(feature = "sensor-nau7802")]
+macro_rules! i2c_scl {
+    ($p:expr) => {
+        $p.GPIO7
+    };
+}
+#[cfg(feature = "sensor-nau7802")]
+pub(crate) use {i2c_scl, i2c_sda};

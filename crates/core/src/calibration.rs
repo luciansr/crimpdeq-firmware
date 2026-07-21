@@ -189,47 +189,87 @@ impl<S: Storage> CalibrationStore<S> {
     }
 }
 
+/// In-memory calibration state shared by every load-cell driver: the persisted
+/// factor, the live tare offset, and the flash-backed store behind them.
+///
+/// Drivers keep one of these and route all calibration through it, so the fit,
+/// the raw→kg conversion and the persistence live in exactly one place.
+pub struct Calibration<S> {
+    store: CalibrationStore<S>,
+    factor: f32,
+    tare: i32,
+}
+
+impl<S: Storage> Calibration<S> {
+    /// Build calibration state, loading the persisted factor (or the default).
+    pub fn new(storage: S, sector_size: u32) -> Self {
+        let mut store = CalibrationStore::new(storage, sector_size);
+        let factor = store
+            .load_or_default()
+            .unwrap_or(DEFAULT_CALIBRATION_FACTOR);
+        Self {
+            store,
+            factor,
+            tare: 0,
+        }
+    }
+
+    /// The calibration factor currently held in memory.
+    pub fn factor(&self) -> f32 {
+        self.factor
+    }
+
+    /// Set the tare offset (a raw, untared reading taken with no load).
+    pub fn set_tare(&mut self, tare: i32) {
+        self.tare = tare;
+    }
+
+    /// The current tare offset.
+    pub fn tare(&self) -> i32 {
+        self.tare
+    }
+
+    /// Convert an untared raw reading to kilograms using the tare and factor.
+    pub fn to_kg(&self, raw: i32) -> f32 {
+        raw_tared_to_kg(raw - self.tare, self.factor)
+    }
+
+    /// Validate, persist and adopt a new calibration factor.
+    pub fn update_factor(&mut self, factor: f32) -> Result<(), CalibrationError> {
+        self.store.save(factor)?;
+        self.factor = factor;
+        Ok(())
+    }
+
+    /// Persist and adopt the default calibration factor.
+    pub fn reset_to_default(&mut self) -> Result<(), CalibrationError> {
+        self.store.save(DEFAULT_CALIBRATION_FACTOR)?;
+        self.factor = DEFAULT_CALIBRATION_FACTOR;
+        Ok(())
+    }
+
+    /// Read the persisted factor from flash, falling back to the default.
+    pub fn stored_factor(&mut self) -> Result<f32, CalibrationError> {
+        self.store.load_or_default()
+    }
+
+    /// Fit a factor to `(raw, weight_kg)` points, then persist and adopt it.
+    ///
+    /// Returns the applied factor, or [`CalibrationError::InvalidCalibration`]
+    /// if no valid factor could be fit.
+    pub fn apply_points(&mut self, points: &[(f32, f32)]) -> Result<f32, CalibrationError> {
+        let factor = fit_calibration_factor(points).ok_or(CalibrationError::InvalidCalibration)?;
+        self.update_factor(factor)?;
+        Ok(factor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use embedded_storage::{ReadStorage, Storage};
-
     use super::*;
+    use crate::test_util::MemStorage;
 
-    /// An in-memory, byte-addressable storage used to exercise `CalibrationStore`.
-    /// Blank storage reads back `0xFF`, mirroring erased flash.
-    struct MemStorage {
-        data: [u8; 64],
-    }
-
-    impl MemStorage {
-        fn new() -> Self {
-            Self { data: [0xFF; 64] }
-        }
-    }
-
-    impl ReadStorage for MemStorage {
-        type Error = ();
-        fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
-            let start = offset as usize;
-            bytes.copy_from_slice(&self.data[start..start + bytes.len()]);
-            Ok(())
-        }
-        fn capacity(&self) -> usize {
-            self.data.len()
-        }
-    }
-
-    impl Storage for MemStorage {
-        fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
-            let start = offset as usize;
-            self.data[start..start + bytes.len()].copy_from_slice(bytes);
-            Ok(())
-        }
-    }
-
-    // The store reserves a 16-byte "sector" so the 64-byte MemStorage keeps the
-    // blob in its final 16 bytes (offset 48).
-    const SECTOR: u32 = 16;
+    const SECTOR: u32 = MemStorage::SECTOR;
 
     #[test]
     fn save_then_load_round_trips() {
@@ -247,11 +287,13 @@ mod tests {
 
     #[test]
     fn corrupted_checksum_is_rejected() {
-        let mut store = CalibrationStore::new(MemStorage::new(), SECTOR);
-        store.save(0.05).unwrap();
-        // Flip a bit in the stored checksum region (last 4 bytes of the blob).
-        store.storage.data[60] ^= 0x01;
-        assert_eq!(store.load(), Err(CalibrationError::InvalidCalibration));
+        // Flip a bit in the checksum region (last 4 bytes of the blob).
+        let mut blob = encode_blob(0.05);
+        blob[12] ^= 0x01;
+        assert_eq!(
+            decode_blob(&blob),
+            Err(CalibrationError::InvalidCalibration)
+        );
     }
 
     #[test]
@@ -307,5 +349,40 @@ mod tests {
         // 1000 raw counts * 0.08 g/count = 80 g = 0.08 kg
         assert!((raw_tared_to_kg(1000, 0.08) - 0.08).abs() < 1e-6);
         assert_eq!(raw_tared_to_kg(0, 0.08), 0.0);
+    }
+
+    #[test]
+    fn calibration_applies_tare_before_scaling() {
+        let mut cal = Calibration::new(MemStorage::new(), SECTOR);
+        cal.set_tare(500);
+        // (1500 - 500) counts * 0.08 g = 80 g = 0.08 kg
+        assert!((cal.to_kg(1500) - 0.08).abs() < 1e-6);
+        // A reading at the tare point weighs nothing.
+        assert_eq!(cal.to_kg(500), 0.0);
+    }
+
+    #[test]
+    fn calibration_persists_and_reloads_the_factor() {
+        let mut cal = Calibration::new(MemStorage::new(), SECTOR);
+        assert_eq!(cal.factor(), DEFAULT_CALIBRATION_FACTOR); // blank flash -> default
+        cal.update_factor(0.05).unwrap();
+        assert_eq!(cal.factor(), 0.05);
+        assert_eq!(cal.stored_factor().unwrap(), 0.05);
+        cal.reset_to_default().unwrap();
+        assert_eq!(cal.factor(), DEFAULT_CALIBRATION_FACTOR);
+    }
+
+    #[test]
+    fn calibration_apply_points_fits_and_stores() {
+        let mut cal = Calibration::new(MemStorage::new(), SECTOR);
+        let factor = cal.apply_points(&[(0.0, 0.0), (200.0, 0.1)]).unwrap();
+        assert!((factor - 0.5).abs() < 1e-4);
+        assert_eq!(cal.factor(), factor);
+        // Too few valid points -> rejected, factor unchanged.
+        assert_eq!(
+            cal.apply_points(&[(1.0, 1.0)]),
+            Err(CalibrationError::InvalidCalibration)
+        );
+        assert_eq!(cal.factor(), factor);
     }
 }

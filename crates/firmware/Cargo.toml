@@ -6,10 +6,16 @@ name    = "crimpdeq"
 version = "0.3.1"
 
 [features]
-default = ["board-esp32c3-devkit"]
+default = ["board-esp32c3-devkit", "sensor-hx711"]
 # Board selection (mutually exclusive; see `src/board.rs`).
 board-esp32c3-devkit = [] # ESP32-C3 DevKit — the original Crimpdeq wiring.
 board-xiao-esp32c3 = []    # Seeed Studio XIAO ESP32-C3.
+# Sensor selection (mutually exclusive; see `src/sensor.rs`).
+sensor-hx711 = []   # Bit-banged HX711 (upstream default).
+sensor-nau7802 = [] # NAU7802 over I2C.
+# NAU7802 output data rate (defaults to 80 SPS when neither is set).
+nau-rate-80 = []
+nau-rate-320 = []
 
 [dependencies]
 crimpdeq-core = { path = "../core" }

@@ -4,6 +4,7 @@
 use core::cell::RefCell;
 
 use bt_hci::controller::ExternalController;
+use crimpdeq_core::sensor::LoadCell;
 use critical_section::Mutex;
 use defmt::{debug, error, info, warn};
 use embassy_executor::Spawner;
@@ -15,8 +16,6 @@ use esp_hal::{
     Config,
     analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation},
     clock::CpuClock,
-    delay::Delay,
-    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     interrupt::software::SoftwareInterruptControl,
     peripherals,
     rtc_cntl::Rtc,
@@ -29,7 +28,6 @@ use trouble_host::prelude::*;
 
 use crate::{
     ble::{CONNECTIONS_MAX, L2CAP_CHANNELS_MAX, L2CAP_MTU, Server, advertise},
-    hx711::Hx711,
     progressor::{
         CalibrationPoint,
         ControlOpCode,
@@ -47,8 +45,10 @@ use crate::{
 
 pub mod ble;
 pub mod board;
+#[cfg(feature = "sensor-hx711")]
 pub mod hx711;
 pub mod progressor;
+pub mod sensor;
 
 // Helper macro for static allocation
 macro_rules! mk_static {
@@ -99,20 +99,47 @@ async fn main(spawner: Spawner) -> ! {
     let connector = BleConnector::new(bluetooth, ble_config).unwrap();
     let controller: ExternalController<_, 1> = ExternalController::new(connector);
 
-    // Initialize load cell pins (board module names the GPIOs)
-    let clock_pin = Output::new(
-        board::hx711_clock_pin!(peripherals),
-        Level::Low,
-        OutputConfig::default(),
-    );
-    let data_pin = Input::new(
-        board::hx711_data_pin!(peripherals),
-        InputConfig::default().with_pull(Pull::None),
-    );
-    let delay = Delay::new();
-
     // Initialize Flash Storage
     let flash = FlashStorage::new(peripherals.FLASH);
+
+    // Construct the selected load-cell driver. The board module names the GPIOs;
+    // the sensor module resolves `Sensor` to the concrete driver.
+    #[cfg(feature = "sensor-hx711")]
+    let load_cell = {
+        use esp_hal::{
+            delay::Delay,
+            gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
+        };
+        let clock_pin = Output::new(
+            board::hx711_clock_pin!(peripherals),
+            Level::Low,
+            OutputConfig::default(),
+        );
+        let data_pin = Input::new(
+            board::hx711_data_pin!(peripherals),
+            InputConfig::default().with_pull(Pull::None),
+        );
+        sensor::Sensor::new(data_pin, clock_pin, Delay::new(), flash)
+    };
+    #[cfg(feature = "sensor-nau7802")]
+    let load_cell = {
+        use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+        let i2c = I2c::new(peripherals.I2C0, I2cConfig::default())
+            .unwrap()
+            .with_sda(board::i2c_sda!(peripherals))
+            .with_scl(board::i2c_scl!(peripherals))
+            .into_async();
+        sensor::Sensor::new(
+            i2c,
+            embassy_time::Delay,
+            crimpdeq_core::sensor::nau7802::DEFAULT_ADDRESS,
+            sensor::NAU_CONFIG,
+            flash,
+            FlashStorage::SECTOR_SIZE,
+        )
+        .await
+        .expect("NAU7802 initialization failed")
+    };
 
     // Initialize RTC
     let rtc = Rtc::new(peripherals.LPWR);
@@ -165,7 +192,7 @@ async fn main(spawner: Spawner) -> ! {
     });
 
     // Spawn tasks
-    spawner.spawn(measurement_task(channel, clock_pin, data_pin, delay, flash).unwrap());
+    spawner.spawn(measurement_task(channel, load_cell).unwrap());
     spawner.spawn(battery_voltage_task(battery_adc, battery_pin).unwrap());
     spawner.spawn(deep_sleep_task(rtc).unwrap());
 
@@ -316,17 +343,13 @@ async fn battery_voltage_task(
 #[embassy_executor::task]
 async fn measurement_task(
     channel: &'static DataPointChannel,
-    clock_pin: Output<'static>,
-    data_pin: Input<'static>,
-    delay: Delay,
-    flash: FlashStorage<'static>,
+    mut load_cell: sensor::Sensor<'static>,
 ) {
-    let mut load_cell = Hx711::new(data_pin, clock_pin, delay, flash);
     if let Err(e) = load_cell.tare().await {
         error!("Initial tare failed: {:?}", defmt::Debug2Format(&e));
     }
     let mut measurement_buffer = WeightMeasurementBatch::new();
-    let mut hx711_powered_down = false;
+    let mut sensor_powered_down = false;
 
     loop {
         // Get current device state
@@ -339,19 +362,23 @@ async fn measurement_task(
             )
         });
 
-        if hx711_powered_down && sleep_state == SleepState::Awake {
-            info!("Waking HX711 after sleep request was cancelled");
-            load_cell.power_up();
-            hx711_powered_down = false;
+        if sensor_powered_down && sleep_state == SleepState::Awake {
+            info!("Waking sensor after sleep request was cancelled");
+            if let Err(e) = load_cell.power_up().await {
+                error!("Failed to power up sensor: {:?}", defmt::Debug2Format(&e));
+            }
+            sensor_powered_down = false;
         }
 
         match sleep_state {
             SleepState::Requested(reason) => {
-                if !hx711_powered_down {
-                    info!("Powering down HX711 before deep sleep: {:?}", reason);
+                if !sensor_powered_down {
+                    info!("Powering down sensor before deep sleep: {:?}", reason);
                     measurement_buffer.clear();
-                    load_cell.power_down();
-                    hx711_powered_down = true;
+                    if let Err(e) = load_cell.power_down().await {
+                        error!("Failed to power down sensor: {:?}", defmt::Debug2Format(&e));
+                    }
+                    sensor_powered_down = true;
                     critical_section::with(|cs| {
                         DEVICE_STATE.borrow_ref_mut(cs).mark_sleep_ready();
                     });

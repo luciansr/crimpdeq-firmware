@@ -44,12 +44,16 @@ jobs:
   # `.cargo/config.toml` sets the chip target, the linker flags and build-std.
   # One job per board so each supported wiring keeps compiling.
   firmware:
-    name: Firmware | ${{ matrix.board }}
+    name: Firmware | ${{ matrix.features }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        board: [board-esp32c3-devkit, board-xiao-esp32c3]
+        features:
+          - board-esp32c3-devkit,sensor-hx711
+          - board-xiao-esp32c3,sensor-hx711
+          - board-esp32c3-devkit,sensor-nau7802
+          - board-xiao-esp32c3,sensor-nau7802,nau-rate-320
     defaults:
       run:
         working-directory: crates/firmware
@@ -65,9 +69,9 @@ jobs:
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo +nightly build --release --no-default-features --features ${{ matrix.board }}
+        run: cargo +nightly build --release --no-default-features --features ${{ matrix.features }}
       - name: Clippy
-        run: cargo +nightly clippy --release --no-default-features --features ${{ matrix.board }} -- -D warnings
+        run: cargo +nightly clippy --release --no-default-features --features ${{ matrix.features }} -- -D warnings
 
   fmt:
     name: Format

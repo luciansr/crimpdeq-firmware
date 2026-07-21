@@ -81,6 +81,27 @@ cargo +nightly build --release                                             # Dev
 cargo +nightly build --release --no-default-features --features board-xiao-esp32c3
 ```
 
+## Sensors
+
+The load-cell ADC is selected at compile time by a mutually-exclusive `sensor-*` feature; the
+default is the bit-banged HX711 (upstream behavior). `crates/firmware/src/sensor.rs` resolves
+the concrete driver and the BLE packet size; register-based drivers live in
+`crates/core::sensor` (host-tested with a mock bus).
+
+| Sensor  | Feature          | Bus  | Firmware pins        | Rate feature(s)           | Samples/packet |
+| ------- | ---------------- | ---- | -------------------- | ------------------------- | -------------- |
+| HX711   | `sensor-hx711`   | GPIO | clk GPIO5, data GPIO4 | fixed (~80 Hz)            | 5              |
+| NAU7802 | `sensor-nau7802` | I2C  | SDA GPIO6, SCL GPIO7  | `nau-rate-80` (default) / `nau-rate-320` | 5 / 20 |
+
+Faster rates pack more samples per BLE packet so the radio wakes less often, while each packet
+still fits inside a single ATT notification (no L2CAP fragmentation).
+
+```bash
+# NAU7802 at 320 SPS on the XIAO
+cargo +nightly build --release --no-default-features \
+  --features board-xiao-esp32c3,sensor-nau7802,nau-rate-320
+```
+
 ## Hardware / wiring
 
 Connection manuals (LiPo + switch + ESP32-C3 + ADC + load cell + battery divider) live
