@@ -6,3 +6,4 @@ license     = "MIT OR Apache-2.0"
 description = "Host-testable, hardware-agnostic core logic for the Crimpdeq firmware"
 
 [dependencies]
+embedded-storage = "0.3.1"

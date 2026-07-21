@@ -210,7 +210,6 @@ dependencies = [
  "embassy-sync 0.7.2",
  "embassy-time",
  "embedded-hal 1.0.0",
- "embedded-storage",
  "esp-alloc",
  "esp-bootloader-esp-idf",
  "esp-hal",
@@ -226,6 +225,9 @@ dependencies = [
 [[package]]
 name = "crimpdeq-core"
 version = "0.1.0"
+dependencies = [
+ "embedded-storage",
+]
 
 [[package]]
 name = "critical-section"

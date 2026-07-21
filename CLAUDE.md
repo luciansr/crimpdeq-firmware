@@ -76,19 +76,23 @@ Delivered as a stack of small branches off `main`, **restructure first**:
    (`battery::battery_mv_from_adc`, which the firmware's battery task now calls). CI splits
    into a host `core` job (flag-free `cargo test`) and a chip `firmware` job. Firmware
    behavior is unchanged.
-2. **`feat/core-hx711`** — extract `calibration` and the HX711 driver (behind a `LoadCell`
-   trait) into `crates/core` with host + mock-GPIO tests; the firmware drives the core
-   driver. Behavior identical.
+2. **`feat/core-calibration`** — extract the load-cell `calibration` logic (least-squares
+   fit, raw→kg conversion, and the persisted blob over `embedded-storage`) into
+   `crates/core` with host tests; the firmware's HX711 driver delegates to it. Behavior
+   identical.
 3. **`feat/board-features`** — board selection via features: `board-esp32c3-devkit`
    (default, original wiring) and `board-xiao-esp32c3`. A `board` module is the single
    place GPIOs are named.
-4. **`feat/sensor-nau7802`** — NAU7802 (I2C) driver + mock-I2C tests; compile-time sample
-   rate (`nau-rate-80`/`nau-rate-320`).
+4. **`feat/sensor-nau7802`** — introduce a `LoadCell` trait and a NAU7802 (I2C) driver in
+   core with mock-I2C tests; the firmware dispatches on the selected sensor. Compile-time
+   sample rate (`nau-rate-80`/`nau-rate-320`).
 5. **`feat/sensor-ads1220`** — ADS1220 (SPI) driver with a ratiometric reference + mock-SPI
    tests; compile-time sample rate (`ads-rate-90`/`ads-rate-1000`).
 
 Each sensor is selected at compile time by a mutually-exclusive `sensor-*` feature and each
 board by a `board-*` feature; the default build stays DevKit + HX711 (upstream behavior).
+The bit-banged HX711 stays a firmware-native driver (its microsecond timing, critical
+sections and readiness timeout are device-specific); only its calibration lives in core.
 
 ## Conventions
 

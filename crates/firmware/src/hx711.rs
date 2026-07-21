@@ -8,10 +8,16 @@
 /// [loadcell]: https://crates.io/crates/loadcell
 use core::fmt;
 
+use crimpdeq_core::calibration::{
+    CalibrationError,
+    CalibrationStore,
+    DEFAULT_CALIBRATION_FACTOR,
+    fit_calibration_factor,
+    raw_tared_to_kg,
+};
 use defmt::{debug, error, info};
 use embassy_time::{Duration, with_timeout};
 use embedded_hal::delay::DelayNs;
-use embedded_storage::{ReadStorage, Storage};
 use esp_hal::{
     delay::Delay,
     gpio::{Input, Output},
@@ -31,18 +37,10 @@ const HX711_SIGN_BIT: u32 = 0x800000;
 /// Timeout waiting for the HX711 data pin to signal readiness.
 const HX711_READY_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Magic value used to validate stored calibration data.
-const CALIBRATION_STORAGE_MAGIC: u32 = 0x4344_5146;
-/// Storage format version for persisted calibration data.
-const CALIBRATION_STORAGE_VERSION: u32 = 1;
-/// Number of bytes used to store the persisted calibration blob.
-const CALIBRATION_STORAGE_SIZE: usize = 16;
 /// The default number of samples for taring
 const DEFAULT_TARING_SAMPLES: usize = 16;
 /// The default number of samples for calibration
 const DEFAULT_CALIBRATION_SAMPLES: usize = 100;
-/// The default calibration value.
-const DEFAULT_CALIBRATION_FACTOR: f32 = 0.08;
 
 /// Custom error type for HX711 operations
 #[derive(Debug)]
@@ -53,6 +51,15 @@ pub enum Hx711Error {
     InvalidCalibration,
     /// Timed out waiting for the HX711 to become ready.
     NotReadyTimeout,
+}
+
+impl From<CalibrationError> for Hx711Error {
+    fn from(error: CalibrationError) -> Self {
+        match error {
+            CalibrationError::Flash => Hx711Error::FlashError,
+            CalibrationError::InvalidCalibration => Hx711Error::InvalidCalibration,
+        }
+    }
 }
 
 impl fmt::Display for Hx711Error {
@@ -87,13 +94,13 @@ pub struct Hx711<'d> {
     clock: Output<'d>,
     /// Delay instance
     delay: Delay,
-    /// Flash storage
-    flash: FlashStorage<'d>,
+    /// Persisted calibration factor, backed by the on-chip flash.
+    calibration: CalibrationStore<FlashStorage<'d>>,
     /// Gain mode
     gain_mode: GainMode,
     /// Tare value
     tare_value: i32,
-    /// Calibration
+    /// Calibration factor currently held in memory.
     calibration_factor: f32,
 }
 
@@ -108,128 +115,33 @@ impl<'d> Hx711<'d> {
         info!("HX711 initialized");
         clock.set_low();
 
-        let mut hx711 = Self {
+        let mut calibration = CalibrationStore::new(flash, FlashStorage::SECTOR_SIZE);
+        let calibration_factor = calibration
+            .load_or_default()
+            .unwrap_or(DEFAULT_CALIBRATION_FACTOR);
+
+        Self {
             data,
             clock,
             delay,
-            flash,
+            calibration,
             gain_mode: GainMode::A64,
             tare_value: 0,
-            calibration_factor: 0.0,
-        };
-
-        hx711.calibration_factor = hx711
-            .get_calibration_factor()
-            .unwrap_or(DEFAULT_CALIBRATION_FACTOR);
-
-        hx711
-    }
-
-    fn calibration_storage_offset(&self) -> Result<u32, Hx711Error> {
-        let capacity = self.flash.capacity();
-        let sector_size = FlashStorage::SECTOR_SIZE as usize;
-
-        if capacity < sector_size {
-            error!("Flash capacity too small for calibration storage");
-            return Err(Hx711Error::FlashError);
+            calibration_factor,
         }
-
-        Ok((capacity - sector_size) as u32)
-    }
-
-    fn calibration_checksum(factor_bits: u32) -> u32 {
-        CALIBRATION_STORAGE_MAGIC ^ CALIBRATION_STORAGE_VERSION ^ factor_bits ^ 0xA5A5_5A5A
-    }
-
-    /// Read calibration factor from flash
-    fn read_from_flash(&mut self) -> Result<f32, Hx711Error> {
-        let mut bytes = [0u8; CALIBRATION_STORAGE_SIZE];
-        let offset = self.calibration_storage_offset()?;
-
-        self.flash.read(offset, &mut bytes).map_err(|_| {
-            error!("Failed to read calibration factor from flash");
-            Hx711Error::FlashError
-        })?;
-
-        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let factor_bits = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let checksum = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-
-        if magic != CALIBRATION_STORAGE_MAGIC || version != CALIBRATION_STORAGE_VERSION {
-            info!("Calibration storage missing or version mismatch");
-            return Err(Hx711Error::InvalidCalibration);
-        }
-
-        if checksum != Self::calibration_checksum(factor_bits) {
-            error!("Calibration storage checksum mismatch");
-            return Err(Hx711Error::InvalidCalibration);
-        }
-
-        let factor = f32::from_bits(factor_bits);
-        if !Self::is_valid_calibration_factor(factor) {
-            info!("Invalid calibration factor read from flash");
-            return Err(Hx711Error::InvalidCalibration);
-        }
-
-        Ok(factor)
-    }
-
-    /// Check if the calibration factor is valid
-    pub fn is_valid_calibration_factor(factor: f32) -> bool {
-        !factor.is_nan() && factor != 0.0
-    }
-
-    /// Write calibration factor to flash
-    fn write_to_flash(&mut self, calibration_factor: f32) -> Result<(), Hx711Error> {
-        if !Self::is_valid_calibration_factor(calibration_factor) {
-            return Err(Hx711Error::InvalidCalibration);
-        }
-
-        let factor_bits = calibration_factor.to_bits();
-        let checksum = Self::calibration_checksum(factor_bits);
-        let mut bytes = [0u8; CALIBRATION_STORAGE_SIZE];
-        bytes[0..4].copy_from_slice(&CALIBRATION_STORAGE_MAGIC.to_le_bytes());
-        bytes[4..8].copy_from_slice(&CALIBRATION_STORAGE_VERSION.to_le_bytes());
-        bytes[8..12].copy_from_slice(&factor_bits.to_le_bytes());
-        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-
-        let offset = self.calibration_storage_offset()?;
-        self.flash.write(offset, &bytes).map_err(|_| {
-            error!("Failed to write calibration factor to flash");
-            Hx711Error::FlashError
-        })?;
-
-        Ok(())
     }
 
     /// Update the calibration factor in memory and flash.
     pub fn update_calibration_factor(&mut self, factor: f32) -> Result<(), Hx711Error> {
-        if !Self::is_valid_calibration_factor(factor) {
-            error!("Invalid calibration factor: {}", factor);
-            return Err(Hx711Error::InvalidCalibration);
-        }
-
         info!("Updating calibration factor: {}", factor);
-        self.write_to_flash(factor)?;
-
+        self.calibration.save(factor)?;
         self.calibration_factor = factor;
         Ok(())
     }
 
+    /// Read the calibration factor from flash, falling back to the default.
     pub fn get_calibration_factor(&mut self) -> Result<f32, Hx711Error> {
-        // Get the calibration factor from the NVS flash storage.
-        match self.read_from_flash() {
-            Ok(factor) => {
-                info!("Calibration factor read from flash: {:?}", factor);
-                Ok(factor)
-            }
-            Err(Hx711Error::InvalidCalibration) => {
-                info!("Using default calibration factor");
-                Ok(DEFAULT_CALIBRATION_FACTOR)
-            }
-            Err(e) => Err(e),
-        }
+        Ok(self.calibration.load_or_default()?)
     }
 
     /// Get the current calibration factor.
@@ -237,10 +149,10 @@ impl<'d> Hx711<'d> {
         self.calibration_factor
     }
 
-    /// Set the default calibration factor.
+    /// Restore, persist and adopt the default calibration factor.
     pub fn default_calibration_factor(&mut self) -> Result<(), Hx711Error> {
         debug!("Restoring default calibration factor");
-        self.write_to_flash(DEFAULT_CALIBRATION_FACTOR)?;
+        self.calibration.save(DEFAULT_CALIBRATION_FACTOR)?;
         self.calibration_factor = DEFAULT_CALIBRATION_FACTOR;
         Ok(())
     }
@@ -365,9 +277,7 @@ impl<'d> Hx711<'d> {
     /// Reads a calibrated value, in kg.
     pub async fn read_calibrated(&mut self) -> Result<f32, Hx711Error> {
         let raw_tared = self.read_tared().await?;
-        let calibrated_value = (raw_tared as f32) * self.calibration_factor;
-        // Convert to kg
-        Ok(calibrated_value / 1000.0)
+        Ok(raw_tared_to_kg(raw_tared, self.calibration_factor))
     }
 
     /// Perform two-point calibration with a known target weight
@@ -386,55 +296,17 @@ impl<'d> Hx711<'d> {
 
     /// Apply multi-point calibration using the collected calibration points.
     ///
-    /// This method calculates and applies a best-fit calibration factor
-    /// based on the provided (raw_value, weight) pairs.
+    /// This fits a best-fit calibration factor to the provided
+    /// `(raw_value, weight)` pairs (see [`fit_calibration_factor`]) and, if a
+    /// valid factor is found, persists and adopts it.
     ///
     /// Returns true if calibration was successfully applied, false otherwise.
     pub fn apply_multi_point_calibration(&mut self, calibration_points: &[(f32, f32)]) -> bool {
-        if calibration_points.len() < 2 {
-            error!("Calibration requires at least two points");
+        let Some(scale_factor) = fit_calibration_factor(calibration_points) else {
+            error!("Could not fit a valid calibration factor from the points provided");
             return false;
-        }
+        };
 
-        let mut valid_count = 0usize;
-        let mut base_point: Option<(f32, f32)> = None;
-        let mut sum_delta_raw_weight = 0.0;
-        let mut sum_delta_raw_sq = 0.0;
-
-        for (raw_value, weight) in calibration_points {
-            if !raw_value.is_finite() || !weight.is_finite() || *weight < 0.0 {
-                error!(
-                    "Skipping invalid calibration point raw={}, weight={}",
-                    raw_value, weight
-                );
-                continue;
-            }
-
-            valid_count += 1;
-            if let Some((base_raw, base_weight)) = base_point {
-                let delta_raw = raw_value - base_raw;
-                // Incoming calibration weights are expressed in kg, while
-                // calibration_factor operates on grams before read_calibrated()
-                // converts back to kg.
-                let delta_weight = (weight - base_weight) * 1000.0;
-                sum_delta_raw_weight += delta_raw * delta_weight;
-                sum_delta_raw_sq += delta_raw * delta_raw;
-            } else {
-                base_point = Some((*raw_value, *weight));
-            }
-        }
-
-        if valid_count < 2 {
-            error!("Calibration requires at least two valid points");
-            return false;
-        }
-
-        if sum_delta_raw_sq.abs() < f32::EPSILON {
-            error!("Invalid calibration - points are too close together");
-            return false;
-        }
-
-        let scale_factor = sum_delta_raw_weight / sum_delta_raw_sq;
         match self.update_calibration_factor(scale_factor) {
             Ok(_) => {
                 info!(
