@@ -84,3 +84,39 @@ macro_rules! i2c_scl {
 }
 #[cfg(feature = "sensor-nau7802")]
 pub(crate) use {i2c_scl, i2c_sda};
+
+// SPI bus + control pins for the ADS1220. GPIO8/9/10 are the XIAO's D8/D9/D10
+// SPI pads; CS and DRDY use GPIO4/GPIO5 (the XIAO's D2/D3), which are free when
+// the HX711 is not selected and avoid both boards' battery pins.
+#[cfg(feature = "sensor-ads1220")]
+macro_rules! spi_sck {
+    ($p:expr) => {
+        $p.GPIO8
+    };
+}
+#[cfg(feature = "sensor-ads1220")]
+macro_rules! spi_miso {
+    ($p:expr) => {
+        $p.GPIO9
+    };
+}
+#[cfg(feature = "sensor-ads1220")]
+macro_rules! spi_mosi {
+    ($p:expr) => {
+        $p.GPIO10
+    };
+}
+#[cfg(feature = "sensor-ads1220")]
+macro_rules! spi_cs {
+    ($p:expr) => {
+        $p.GPIO4
+    };
+}
+#[cfg(feature = "sensor-ads1220")]
+macro_rules! ads_drdy {
+    ($p:expr) => {
+        $p.GPIO5
+    };
+}
+#[cfg(feature = "sensor-ads1220")]
+pub(crate) use {ads_drdy, spi_cs, spi_miso, spi_mosi, spi_sck};

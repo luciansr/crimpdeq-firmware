@@ -13,9 +13,13 @@ board-xiao-esp32c3 = []    # Seeed Studio XIAO ESP32-C3.
 # Sensor selection (mutually exclusive; see `src/sensor.rs`).
 sensor-hx711 = []   # Bit-banged HX711 (upstream default).
 sensor-nau7802 = [] # NAU7802 over I2C.
+sensor-ads1220 = ["dep:embedded-hal-bus"] # ADS1220 over SPI (ratiometric).
 # NAU7802 output data rate (defaults to 80 SPS when neither is set).
 nau-rate-80 = []
 nau-rate-320 = []
+# ADS1220 output data rate (defaults to 90 SPS when neither is set).
+ads-rate-90 = []
+ads-rate-1000 = []
 
 [dependencies]
 crimpdeq-core = { path = "../core" }
@@ -29,6 +33,7 @@ embassy-futures = { version = "0.1.2", features = ["defmt"] }
 embassy-sync = { version = "0.7.2", features = ["defmt"] }
 embassy-time = { version = "0.5.1", features = ["defmt"] }
 embedded-hal = "1.0.0"
+embedded-hal-bus = { version = "0.3.0", features = ["async"], optional = true }
 esp-alloc = { version = "0.10.0", features = ["defmt"] }
 esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32c3"] }
 esp-hal = { version = "1.1.1", features = ["defmt", "esp32c3", "unstable"] }

@@ -140,6 +140,49 @@ async fn main(spawner: Spawner) -> ! {
         .await
         .expect("NAU7802 initialization failed")
     };
+    #[cfg(feature = "sensor-ads1220")]
+    let load_cell = {
+        use embedded_hal_bus::spi::ExclusiveDevice;
+        use esp_hal::{
+            gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
+            spi::{
+                Mode,
+                master::{Config as SpiConfig, Spi},
+            },
+            time::Rate,
+        };
+        let spi_bus = Spi::new(
+            peripherals.SPI2,
+            SpiConfig::default()
+                .with_frequency(Rate::from_mhz(1))
+                .with_mode(Mode::_1),
+        )
+        .unwrap()
+        .with_sck(board::spi_sck!(peripherals))
+        .with_mosi(board::spi_mosi!(peripherals))
+        .with_miso(board::spi_miso!(peripherals))
+        .into_async();
+        let cs = Output::new(
+            board::spi_cs!(peripherals),
+            Level::High,
+            OutputConfig::default(),
+        );
+        let spi_device = ExclusiveDevice::new(spi_bus, cs, embassy_time::Delay).unwrap();
+        let drdy = Input::new(
+            board::ads_drdy!(peripherals),
+            InputConfig::default().with_pull(Pull::Up),
+        );
+        sensor::Sensor::new(
+            spi_device,
+            drdy,
+            embassy_time::Delay,
+            sensor::ADS_CONFIG,
+            flash,
+            FlashStorage::SECTOR_SIZE,
+        )
+        .await
+        .expect("ADS1220 initialization failed")
+    };
 
     // Initialize RTC
     let rtc = Rtc::new(peripherals.LPWR);

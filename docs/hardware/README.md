@@ -4,7 +4,7 @@ Crimpdeq is an ESP32-C3 reading a strain-gauge load cell through a 24-bit ADC an
 calibrated weight over BLE. This directory documents how to wire it.
 
 - **Boards:** [ESP32-C3 DevKit](#board-esp32-c3-devkit) · [Seeed XIAO ESP32-C3](#board-seeed-xiao-esp32-c3)
-- **Sensors:** [HX711](hx711.md) · [NAU7802](nau7802.md)
+- **Sensors:** [HX711](hx711.md) · [NAU7802](nau7802.md) · [ADS1220](ads1220.md)
 - **Power:** [LiPo + switch + battery sensing](#power)
 
 The firmware selects one board and one sensor at compile time
@@ -45,26 +45,38 @@ conversion stays correct. A 100 nF cap from the ADC pin to GND steadies the read
 
 The original Crimpdeq wiring (feature `board-esp32c3-devkit`, the default).
 
-| Signal            | GPIO  |
-| ----------------- | ----- |
-| Battery divider   | GPIO1 |
-| HX711 SCK (clock) | GPIO5 |
-| HX711 DOUT (data) | GPIO4 |
-| I2C SDA (NAU7802) | GPIO6 |
-| I2C SCL (NAU7802) | GPIO7 |
+| Signal              | GPIO   |
+| ------------------- | ------ |
+| Battery divider     | GPIO1  |
+| HX711 SCK (clock)   | GPIO5  |
+| HX711 DOUT (data)   | GPIO4  |
+| I2C SDA (NAU7802)   | GPIO6  |
+| I2C SCL (NAU7802)   | GPIO7  |
+| SPI SCK (ADS1220)   | GPIO8  |
+| SPI MISO (ADS1220)  | GPIO9  |
+| SPI MOSI (ADS1220)  | GPIO10 |
+| SPI CS (ADS1220)    | GPIO4  |
+| DRDY (ADS1220)      | GPIO5  |
+
+The HX711 and ADS1220 pins overlap (only one sensor is compiled at a time).
 
 ## Board: Seeed XIAO ESP32-C3
 
 Feature `board-xiao-esp32c3`. GPIO1 is **not** broken out on the XIAO, so the battery divider
 moves to **A1 (GPIO3)**; every other pin matches the DevKit.
 
-| Signal            | XIAO pad | GPIO  |
-| ----------------- | -------- | ----- |
-| Battery divider   | A1       | GPIO3 |
-| HX711 SCK (clock) | D3       | GPIO5 |
-| HX711 DOUT (data) | D2       | GPIO4 |
-| I2C SDA (NAU7802) | D4       | GPIO6 |
-| I2C SCL (NAU7802) | D5       | GPIO7 |
+| Signal             | XIAO pad | GPIO   |
+| ------------------ | -------- | ------ |
+| Battery divider    | A1       | GPIO3  |
+| HX711 SCK (clock)  | D3       | GPIO5  |
+| HX711 DOUT (data)  | D2       | GPIO4  |
+| I2C SDA (NAU7802)  | D4       | GPIO6  |
+| I2C SCL (NAU7802)  | D5       | GPIO7  |
+| SPI SCK (ADS1220)  | D8       | GPIO8  |
+| SPI MISO (ADS1220) | D9       | GPIO9  |
+| SPI MOSI (ADS1220) | D10      | GPIO10 |
+| SPI CS (ADS1220)   | D2       | GPIO4  |
+| DRDY (ADS1220)     | D3       | GPIO5  |
 
 > Using a different ESP32-C3 board? Pick free ADC1-capable and I/O pins, then add a `board-*`
 > feature in [`crates/firmware/src/board.rs`](../../crates/firmware/src/board.rs) — the single

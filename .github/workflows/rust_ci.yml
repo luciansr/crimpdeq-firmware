@@ -54,6 +54,8 @@ jobs:
           - board-xiao-esp32c3,sensor-hx711
           - board-esp32c3-devkit,sensor-nau7802
           - board-xiao-esp32c3,sensor-nau7802,nau-rate-320
+          - board-esp32c3-devkit,sensor-ads1220
+          - board-xiao-esp32c3,sensor-ads1220,ads-rate-1000
     defaults:
       run:
         working-directory: crates/firmware

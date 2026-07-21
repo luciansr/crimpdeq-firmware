@@ -6,7 +6,32 @@
 //! mock-bus tested on the host; the bit-banged HX711 stays a firmware-native
 //! driver but implements the same trait.
 
+pub mod ads1220;
 pub mod nau7802;
+
+/// Assemble three big-endian bytes (MSB first) from a 24-bit ADC into a
+/// sign-extended [`i32`]. Shared by the register-based drivers.
+pub(crate) fn assemble_i24(bytes: [u8; 3]) -> i32 {
+    let raw = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | (bytes[2] as u32);
+    if raw & 0x80_0000 != 0 {
+        (raw | 0xFF00_0000) as i32
+    } else {
+        raw as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assemble_i24;
+
+    #[test]
+    fn assemble_i24_sign_extends() {
+        assert_eq!(assemble_i24([0x12, 0x34, 0x56]), 0x0012_3456);
+        assert_eq!(assemble_i24([0x00, 0x00, 0x00]), 0);
+        assert_eq!(assemble_i24([0xFF, 0xFF, 0xFF]), -1);
+        assert_eq!(assemble_i24([0x80, 0x00, 0x00]), -8_388_608);
+    }
+}
 
 /// A load-cell ADC the firmware can drive uniformly.
 ///

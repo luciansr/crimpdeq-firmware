@@ -6,7 +6,7 @@
 use embedded_hal_async::{delay::DelayNs, i2c::I2c};
 use embedded_storage::Storage;
 
-use super::LoadCell;
+use super::{LoadCell, assemble_i24};
 use crate::calibration::{Calibration, CalibrationError};
 
 /// Default 7-bit I2C address of the NAU7802.
@@ -95,16 +95,6 @@ fn ctrl1_byte(gain: Gain) -> u8 {
 /// The `CTRL2` byte for a given rate (conversion-rate select in bits 6:4).
 fn ctrl2_byte(rate: SampleRate) -> u8 {
     (rate as u8) << 4
-}
-
-/// Assemble the three ADC result bytes (MSB first) into a sign-extended i32.
-fn assemble_sample(bytes: [u8; 3]) -> i32 {
-    let raw = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | (bytes[2] as u32);
-    if raw & 0x80_0000 != 0 {
-        (raw | 0xFF00_0000) as i32
-    } else {
-        raw as i32
-    }
 }
 
 /// Errors returned by the NAU7802 driver.
@@ -238,7 +228,7 @@ where
                     .write_read(self.address, &[REG_ADCO_B2], &mut buffer)
                     .await
                     .map_err(Nau7802Error::I2c)?;
-                return Ok(assemble_sample(buffer));
+                return Ok(assemble_i24(buffer));
             }
             self.delay.delay_us(DATA_READY_POLL_DELAY_US).await;
         }
@@ -328,16 +318,6 @@ mod tests {
             address: DEFAULT_ADDRESS,
             calibration: Calibration::new(MemStorage::new(), MemStorage::SECTOR),
         }
-    }
-
-    #[test]
-    fn assembles_signed_24bit_samples() {
-        assert_eq!(assemble_sample([0x12, 0x34, 0x56]), 0x0012_3456);
-        assert_eq!(assemble_sample([0x00, 0x00, 0x00]), 0);
-        // 0xFFFFFF is -1 in 24-bit two's complement.
-        assert_eq!(assemble_sample([0xFF, 0xFF, 0xFF]), -1);
-        // 0x800000 is the most-negative 24-bit value.
-        assert_eq!(assemble_sample([0x80, 0x00, 0x00]), -8_388_608);
     }
 
     #[test]

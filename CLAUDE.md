@@ -88,18 +88,23 @@ default is the bit-banged HX711 (upstream behavior). `crates/firmware/src/sensor
 the concrete driver and the BLE packet size; register-based drivers live in
 `crates/core::sensor` (host-tested with a mock bus).
 
-| Sensor  | Feature          | Bus  | Firmware pins        | Rate feature(s)           | Samples/packet |
-| ------- | ---------------- | ---- | -------------------- | ------------------------- | -------------- |
-| HX711   | `sensor-hx711`   | GPIO | clk GPIO5, data GPIO4 | fixed (~80 Hz)            | 5              |
-| NAU7802 | `sensor-nau7802` | I2C  | SDA GPIO6, SCL GPIO7  | `nau-rate-80` (default) / `nau-rate-320` | 5 / 20 |
+| Sensor  | Feature          | Bus  | Firmware pins                          | Rate feature(s)                          | Samples/packet |
+| ------- | ---------------- | ---- | -------------------------------------- | ---------------------------------------- | -------------- |
+| HX711   | `sensor-hx711`   | GPIO | clk GPIO5, data GPIO4                   | fixed (~80 Hz)                           | 5              |
+| NAU7802 | `sensor-nau7802` | I2C  | SDA GPIO6, SCL GPIO7                    | `nau-rate-80` (default) / `nau-rate-320` | 5 / 20         |
+| ADS1220 | `sensor-ads1220` | SPI  | SCK 8, MISO 9, MOSI 10, CS 4, DRDY 5   | `ads-rate-90` (default) / `ads-rate-1000` | 5 / 22        |
 
-Faster rates pack more samples per BLE packet so the radio wakes less often, while each packet
-still fits inside a single ATT notification (no L2CAP fragmentation).
+The ADS1220 is wired ratiometrically (reference = bridge excitation on REFP0/REFN0). Faster rates
+pack more samples per BLE packet so the radio wakes less often, while each packet still fits inside
+a single ATT notification (no L2CAP fragmentation).
 
 ```bash
 # NAU7802 at 320 SPS on the XIAO
 cargo +nightly build --release --no-default-features \
   --features board-xiao-esp32c3,sensor-nau7802,nau-rate-320
+# ADS1220 at 1000 SPS on the XIAO
+cargo +nightly build --release --no-default-features \
+  --features board-xiao-esp32c3,sensor-ads1220,ads-rate-1000
 ```
 
 ## Hardware / wiring
