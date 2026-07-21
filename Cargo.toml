@@ -5,6 +5,13 @@ license = "MIT OR Apache-2.0"
 name    = "crimpdeq"
 version = "0.3.1"
 
+[workspace]
+members        = ["crimpdeq-core"]
+# `cargo build` at the root builds only the firmware (which targets the ESP32-C3);
+# `crimpdeq-core` is a host-testable library built explicitly with `-p crimpdeq-core`.
+default-members = ["."]
+resolver        = "2"
+
 [dependencies]
 arrayvec = { version = "0.7.6", default-features = false }
 bt-hci = { version = "0.8.1", features = ["defmt"] }

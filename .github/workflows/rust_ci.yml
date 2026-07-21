@@ -46,3 +46,20 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run command
         run: cargo +nightly ${{ matrix.action.command }} ${{ matrix.action.args }}
+
+  # Host unit tests for the hardware-agnostic core logic. The firmware crate
+  # itself is `no_main` and cross-compiled, so its logic is tested here instead.
+  core-tests:
+    name: Core unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly
+      - name: Enable caching
+        uses: Swatinem/rust-cache@v2
+      - name: Run core tests
+        run: cargo +nightly test -p crimpdeq-core --target x86_64-unknown-linux-gnu

@@ -5,18 +5,8 @@ flash = "espflash flash --chip esp32c3"
 
 [target.riscv32imc-unknown-none-elf]
 runner = "probe-rs run --chip esp32c3 --no-location --preverify --restore-unwritten --always-print-stacktrace"
-
-[env]
-# Defmt Logging
-DEFMT_LOG = "off" # Use "trace/debug/info/error/off,crimpdeq=debug" to enable defmt logging
-
-# Progressor
-CALIBRATION_CURVE     = "FFFFFFFFFFFFFFFF00000000"
-DEVICE_ID             = "AAAAAAAAAAAA"
-DEVICE_NAME           = "Progressor_7125"
-DEVICE_VERSION_NUMBER = "2.0.4"
-
-[build]
+# Embedded link flags are scoped to the firmware target so they do not leak into
+# host builds (e.g. `cargo test -p crimpdeq-core --target x86_64-unknown-linux-gnu`).
 rustflags = [
   # Required to obtain backtraces
   "-C",
@@ -29,7 +19,23 @@ rustflags = [
   "link-arg=-Tlinkall.x",
 ]
 
+[env]
+# Defmt Logging
+DEFMT_LOG = "off" # Use "trace/debug/info/error/off,crimpdeq=debug" to enable defmt logging
+
+# Progressor
+CALIBRATION_CURVE     = "FFFFFFFFFFFFFFFF00000000"
+DEVICE_ID             = "AAAAAAAAAAAA"
+DEVICE_NAME           = "Progressor_7125"
+DEVICE_VERSION_NUMBER = "2.0.4"
+
+[build]
+# `cargo build` defaults to the firmware target. Host builds override with
+# `--target x86_64-unknown-linux-gnu` (used for `crimpdeq-core` unit tests).
 target = "riscv32imc-unknown-none-elf"
 
-[unstable]
-build-std = ["alloc", "core"]
+# NOTE: `build-std` is intentionally not set. Rustup ships a precompiled `rust-std`
+# for `riscv32imc-unknown-none-elf`, so the firmware builds without it — and the
+# stable release build already ignored `[unstable]`, so shipped binaries are
+# unchanged. Dropping it lets `crimpdeq-core` unit tests build against the host's
+# precompiled std instead of a source-built sysroot.

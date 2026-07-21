@@ -1,0 +1,26 @@
+[package]
+name        = "crimpdeq-core"
+version     = "0.1.0"
+edition     = "2024"
+license     = "MIT OR Apache-2.0"
+description = "Host-testable, hardware-agnostic core logic for the Crimpdeq firmware"
+
+[dependencies]
+arrayvec = { version = "0.7.6", default-features = false }
+critical-section = "1.2.0"
+defmt = { version = "1.1.0", optional = true }
+embedded-hal = "1.0.0"
+embedded-hal-async = "1.0.0"
+embedded-storage = "0.3.1"
+
+[features]
+# Adds `defmt::Format` implementations so the firmware can log core types.
+defmt = ["dep:defmt"]
+
+[dev-dependencies]
+# The `std` critical-section impl lets the bit-bang code run under host tests.
+critical-section = { version = "1.2.0", features = ["std"] }
+embedded-hal-mock = { version = "0.11.1", default-features = false, features = [
+    "eh1",
+    "embedded-hal-async",
+] }
