@@ -10,9 +10,25 @@ env:
 
 jobs:
   publish-release:
-    name: Generating binary
+    name: ${{ matrix.name }}
     permissions: write-all
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: devkit-hx711
+            features: board-esp32c3-devkit,sensor-hx711
+          - name: xiao-hx711
+            features: board-xiao-esp32c3,sensor-hx711
+          - name: devkit-nau7802
+            features: board-esp32c3-devkit,sensor-nau7802
+          - name: xiao-nau7802-320
+            features: board-xiao-esp32c3,sensor-nau7802,nau-rate-320
+          - name: devkit-ads1220
+            features: board-esp32c3-devkit,sensor-ads1220
+          - name: xiao-ads1220-1000
+            features: board-xiao-esp32c3,sensor-ads1220,ads-rate-1000
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,27 +48,27 @@ jobs:
 
       - name: Cargo build
         working-directory: crates/firmware
-        run: cargo build --release
+        run: cargo build --release --no-default-features --features ${{ matrix.features }}
       - name: Generate binary
         run: |
-          ${HOME}/.cargo/bin/espflash save-image --chip esp32c3 target/riscv32imc-unknown-none-elf/release/crimpdeq crimpdeq.bin
-          ${HOME}/.cargo/bin/espflash save-image --chip esp32c3 target/riscv32imc-unknown-none-elf/release/crimpdeq crimpdeq-merged.bin --merge
+          ${HOME}/.cargo/bin/espflash save-image --chip esp32c3 target/riscv32imc-unknown-none-elf/release/crimpdeq crimpdeq-${{ matrix.name }}.bin
+          ${HOME}/.cargo/bin/espflash save-image --chip esp32c3 target/riscv32imc-unknown-none-elf/release/crimpdeq crimpdeq-${{ matrix.name }}-merged.bin --merge
 
       - name: Compress (Unix)
         run: |
-          zip -j crimpdeq.zip crimpdeq.bin
-          zip -j crimpdeq-merged.zip crimpdeq-merged.bin
+          zip -j crimpdeq-${{ matrix.name }}.zip crimpdeq-${{ matrix.name }}.bin
+          zip -j crimpdeq-${{ matrix.name }}-merged.zip crimpdeq-${{ matrix.name }}-merged.bin
       - name: Upload compressed artifact
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: crimpdeq*.zip
+          file: crimpdeq-${{ matrix.name }}*.zip
           tag: ${{ github.ref }}
           file_glob: true
       - name: Upload binary artifact
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: crimpdeq*.bin
+          file: crimpdeq-${{ matrix.name }}*.bin
           tag: ${{ github.ref }}
           file_glob: true
