@@ -16,9 +16,12 @@ use embedded_hal_async::digital::Wait;
 use embedded_storage::Storage;
 
 use crate::{
-    calibration::CalibrationStore,
+    calibration::{CalibrationStore, HX711_STORAGE_MAGIC},
     sensor::{LoadCell, SensorError},
 };
+
+/// The default calibration factor (raw counts -> grams) for the HX711.
+pub const DEFAULT_CALIBRATION_FACTOR: f32 = 0.08;
 
 /// The absolute minimum reading. A smaller value is clamped.
 const HX711_MINIMUM: i32 = -(2i32.saturating_pow(24 - 1));
@@ -81,6 +84,18 @@ where
             tare_value: 0,
             calibration,
         }
+    }
+
+    /// Create a driver backed by `storage`, building the calibration store at
+    /// `offset` with the HX711's default factor and storage magic.
+    pub fn with_flash(data: IN, clock: OUT, delay: D, storage: S, offset: u32) -> Self {
+        let calibration = CalibrationStore::new(
+            storage,
+            offset,
+            DEFAULT_CALIBRATION_FACTOR,
+            HX711_STORAGE_MAGIC,
+        );
+        Self::new(data, clock, delay, calibration)
     }
 
     /// Set the gain mode for the next reading.

@@ -4,12 +4,14 @@
 use core::cell::RefCell;
 
 use bt_hci::controller::ExternalController;
+use crimpdeq_core::sensor::{LoadCell, hx711::Hx711};
 use critical_section::Mutex;
 use defmt::{debug, error, info, warn};
 use embassy_executor::Spawner;
 use embassy_futures::{join::join, select::select};
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Timer};
+use embedded_storage::ReadStorage;
 use esp_hal::{
     Async,
     Config,
@@ -29,7 +31,6 @@ use trouble_host::prelude::*;
 
 use crate::{
     ble::{CONNECTIONS_MAX, L2CAP_CHANNELS_MAX, L2CAP_MTU, Server, advertise},
-    hx711::Hx711,
     progressor::{
         CalibrationPoint,
         ControlOpCode,
@@ -46,7 +47,6 @@ use crate::{
 };
 
 pub mod ble;
-pub mod hx711;
 pub mod progressor;
 
 // Helper macro for static allocation
@@ -318,7 +318,9 @@ async fn measurement_task(
     delay: Delay,
     flash: FlashStorage<'static>,
 ) {
-    let mut load_cell = Hx711::new(data_pin, clock_pin, delay, flash);
+    // Persist calibration in the last flash sector, as the original driver did.
+    let calibration_offset = (flash.capacity() - FlashStorage::SECTOR_SIZE as usize) as u32;
+    let mut load_cell = Hx711::with_flash(data_pin, clock_pin, delay, flash, calibration_offset);
     if let Err(e) = load_cell.tare().await {
         error!("Initial tare failed: {:?}", defmt::Debug2Format(&e));
     }
@@ -338,7 +340,9 @@ async fn measurement_task(
 
         if hx711_powered_down && sleep_state == SleepState::Awake {
             info!("Waking HX711 after sleep request was cancelled");
-            load_cell.power_up();
+            if let Err(e) = load_cell.power_up().await {
+                warn!("Failed to power up HX711: {:?}", defmt::Debug2Format(&e));
+            }
             hx711_powered_down = false;
         }
 
@@ -347,7 +351,9 @@ async fn measurement_task(
                 if !hx711_powered_down {
                     info!("Powering down HX711 before deep sleep: {:?}", reason);
                     measurement_buffer.clear();
-                    load_cell.power_down();
+                    if let Err(e) = load_cell.power_down().await {
+                        warn!("Failed to power down HX711: {:?}", defmt::Debug2Format(&e));
+                    }
                     hx711_powered_down = true;
                     critical_section::with(|cs| {
                         DEVICE_STATE.borrow_ref_mut(cs).mark_sleep_ready();
