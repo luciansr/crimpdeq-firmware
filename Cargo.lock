@@ -202,6 +202,7 @@ version = "0.3.1"
 dependencies = [
  "arrayvec",
  "bt-hci",
+ "crimpdeq-core",
  "critical-section",
  "defmt 1.1.0",
  "embassy-executor",
@@ -221,6 +222,10 @@ dependencies = [
  "static_cell",
  "trouble-host",
 ]
+
+[[package]]
+name = "crimpdeq-core"
+version = "0.1.0"
 
 [[package]]
 name = "critical-section"

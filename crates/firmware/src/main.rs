@@ -295,10 +295,8 @@ async fn battery_voltage_task(
         let adc_voltage_mv = (adc_voltage_mv / 20) as u16;
         debug!("ADC voltage: {:?}", adc_voltage_mv);
 
-        // Calculate battery voltage using voltage divider formula
-        // Voltage divider: R1=33k, R2=10k
-        // Formula: V_battery = V_adc * (R1 + R2) / R2
-        let battery_voltage_mv = (adc_voltage_mv as u32 * 43) / 10;
+        // Calculate battery voltage through the on-board resistor divider.
+        let battery_voltage_mv = crimpdeq_core::battery::battery_mv_from_adc(adc_voltage_mv as u32);
         info!("Battery voltage: {:?}", battery_voltage_mv);
 
         // Update device state

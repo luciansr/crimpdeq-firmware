@@ -31,6 +31,7 @@ jobs:
           chmod u+x "${HOME}/.cargo/bin/espflash"
 
       - name: Cargo build
+        working-directory: crates/firmware
         run: cargo build --release
       - name: Generate binary
         run: |

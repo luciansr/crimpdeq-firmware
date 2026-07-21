@@ -20,29 +20,60 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust-checks:
-    name: Rust Check | ${{ matrix.action.command }}
+  # Host-testable core logic. Runs from the repo root, which defaults to the
+  # host target, so `cargo test` needs no flags.
+  core:
+    name: Core | test + clippy (host)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        action:
-          - command: build
-            args: --release
-          - command: fmt
-            args: --all -- --check
-          - command: clippy
-            args: --all-features --workspace -- -D warnings
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@v1
         with:
-          target: riscv32imc-unknown-none-elf
-          toolchain: nightly
-          components: rust-src, rustfmt, clippy
+          toolchain: stable
+          components: clippy
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
-      - name: Run command
-        run: cargo +nightly ${{ matrix.action.command }} ${{ matrix.action.args }}
+      - name: Test
+        run: cargo test
+      - name: Clippy
+        run: cargo clippy -p crimpdeq-core --all-targets -- -D warnings
+
+  # Firmware binary for the ESP32-C3. Built from `crates/firmware/`, whose
+  # `.cargo/config.toml` sets the chip target, the linker flags and build-std.
+  firmware:
+    name: Firmware | build + clippy (esp32c3)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/firmware
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly
+          target: riscv32imc-unknown-none-elf
+          components: rust-src, clippy
+      - name: Enable caching
+        uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo +nightly build --release
+      - name: Clippy
+        run: cargo +nightly clippy --release -- -D warnings
+
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly
+          components: rustfmt
+      - name: Check formatting
+        run: cargo +nightly fmt --all -- --check

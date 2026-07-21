@@ -1,0 +1,8 @@
+[package]
+name        = "crimpdeq-core"
+version     = "0.1.0"
+edition     = "2024"
+license     = "MIT OR Apache-2.0"
+description = "Host-testable, hardware-agnostic core logic for the Crimpdeq firmware"
+
+[dependencies]
