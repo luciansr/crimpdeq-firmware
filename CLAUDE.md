@@ -62,6 +62,25 @@ cargo +nightly run --release            # flash + RTT logs via probe-rs
 cargo +nightly fmt --all -- --check
 ```
 
+## Boards
+
+The target board is selected at compile time by a mutually-exclusive `board-*` feature; the
+default is the ESP32-C3 DevKit (the original Crimpdeq wiring). `crates/firmware/src/board.rs`
+is the single place GPIOs are named.
+
+| Board                  | Feature                | HX711 clock / data | Battery ADC pin |
+| ---------------------- | ---------------------- | ------------------ | --------------- |
+| ESP32-C3 DevKit        | `board-esp32c3-devkit` | GPIO5 / GPIO4      | GPIO1           |
+| Seeed XIAO ESP32-C3    | `board-xiao-esp32c3`   | GPIO5 / GPIO4      | A1 (GPIO3)      |
+
+Both boards expect the same battery voltage divider (`R1 = 33 kΩ`, `R2 = 10 kΩ`); GPIO1 is not
+broken out on the XIAO, so its divider feeds A1 instead.
+
+```bash
+cargo +nightly build --release                                             # DevKit (default)
+cargo +nightly build --release --no-default-features --features board-xiao-esp32c3
+```
+
 ## Hardware / wiring
 
 Connection manuals (LiPo + switch + ESP32-C3 + ADC + load cell + battery divider) live

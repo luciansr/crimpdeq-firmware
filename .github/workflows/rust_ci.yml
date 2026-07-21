@@ -42,9 +42,14 @@ jobs:
 
   # Firmware binary for the ESP32-C3. Built from `crates/firmware/`, whose
   # `.cargo/config.toml` sets the chip target, the linker flags and build-std.
+  # One job per board so each supported wiring keeps compiling.
   firmware:
-    name: Firmware | build + clippy (esp32c3)
+    name: Firmware | ${{ matrix.board }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [board-esp32c3-devkit, board-xiao-esp32c3]
     defaults:
       run:
         working-directory: crates/firmware
@@ -60,9 +65,9 @@ jobs:
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo +nightly build --release
+        run: cargo +nightly build --release --no-default-features --features ${{ matrix.board }}
       - name: Clippy
-        run: cargo +nightly clippy --release -- -D warnings
+        run: cargo +nightly clippy --release --no-default-features --features ${{ matrix.board }} -- -D warnings
 
   fmt:
     name: Format

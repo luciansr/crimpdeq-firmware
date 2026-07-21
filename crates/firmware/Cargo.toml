@@ -5,6 +5,12 @@ license = "MIT OR Apache-2.0"
 name    = "crimpdeq"
 version = "0.3.1"
 
+[features]
+default = ["board-esp32c3-devkit"]
+# Board selection (mutually exclusive; see `src/board.rs`).
+board-esp32c3-devkit = [] # ESP32-C3 DevKit — the original Crimpdeq wiring.
+board-xiao-esp32c3 = []    # Seeed Studio XIAO ESP32-C3.
+
 [dependencies]
 crimpdeq-core = { path = "../core" }
 

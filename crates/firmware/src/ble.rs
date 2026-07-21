@@ -96,9 +96,11 @@ fn advertising_data(name: &[u8]) -> Result<ArrayVec<u8, 27>, ()> {
     const FLAG_LE_GENERAL_DISC_MODE: u8 = 0x02;
     const FLAG_BR_EDR_NOT_SUPPORTED: u8 = 0x04;
 
-    // Validate name length
-    if name.len() > 24 {
-        // Max allowed (27 - 3 bytes for flags)
+    // Validate name length. The buffer holds 27 bytes; the layout spends 3 on
+    // the flags AD and 2 on the local-name header (length + type), leaving 22
+    // for the name itself. A longer name would overflow the buffer below (and
+    // `advertise` unwraps this result), so reject it up front.
+    if name.len() > 22 {
         return Err(());
     }
 

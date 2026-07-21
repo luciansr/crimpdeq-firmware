@@ -46,6 +46,7 @@ use crate::{
 };
 
 pub mod ble;
+pub mod board;
 pub mod hx711;
 pub mod progressor;
 
@@ -98,10 +99,14 @@ async fn main(spawner: Spawner) -> ! {
     let connector = BleConnector::new(bluetooth, ble_config).unwrap();
     let controller: ExternalController<_, 1> = ExternalController::new(connector);
 
-    // Initialize load cell pins
-    let clock_pin = Output::new(peripherals.GPIO5, Level::Low, OutputConfig::default());
+    // Initialize load cell pins (board module names the GPIOs)
+    let clock_pin = Output::new(
+        board::hx711_clock_pin!(peripherals),
+        Level::Low,
+        OutputConfig::default(),
+    );
     let data_pin = Input::new(
-        peripherals.GPIO4,
+        board::hx711_data_pin!(peripherals),
         InputConfig::default().with_pull(Pull::None),
     );
     let delay = Delay::new();
@@ -112,9 +117,9 @@ async fn main(spawner: Spawner) -> ! {
     // Initialize RTC
     let rtc = Rtc::new(peripherals.LPWR);
 
-    // Initialize battery voltage reading
+    // Initialize battery voltage reading (board module names the ADC GPIO)
     let mut adc_config = AdcConfig::new();
-    let analog_pin = peripherals.GPIO1;
+    let analog_pin = board::battery_gpio!(peripherals);
     let battery_pin =
         adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(analog_pin, Attenuation::_11dB);
     let battery_adc = Adc::new(peripherals.ADC1, adc_config).into_async();
@@ -280,7 +285,7 @@ async fn deep_sleep_task(mut rtc: Rtc<'static>) {
 async fn battery_voltage_task(
     mut adc: Adc<'static, peripherals::ADC1<'static>, Async>,
     mut pin: AdcPin<
-        peripherals::GPIO1<'static>,
+        board::BatteryGpio<'static>,
         peripherals::ADC1<'static>,
         AdcCalCurve<peripherals::ADC1<'static>>,
     >,
