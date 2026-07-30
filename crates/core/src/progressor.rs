@@ -166,20 +166,6 @@ impl Response<'_> {
         }
     }
 
-    /// Number of payload bytes this response carries, excluding the header.
-    pub const fn payload_len(&self) -> usize {
-        match self {
-            Response::SampleBatteryVoltage(..) | Response::CalibrationFactor(..) => FIELD_SIZE,
-            Response::WeightMeasurement(samples) => samples.len() * WEIGHT_MEASUREMENT_SIZE,
-            Response::CalibrationPoint(..) => 2 * FIELD_SIZE,
-            Response::LowPowerWarning | Response::RfdPeak | Response::RfdPeakSeries => 0,
-            Response::AppVersion(version) => version.len(),
-            Response::ProgressorId(..) => DEVICE_ID_SIZE,
-            #[cfg(feature = "test-mode")]
-            Response::TestModeConfig(..) => TestModeReport::SIZE,
-        }
-    }
-
     /// Write just the payload into `buffer`, returning how many bytes were used.
     ///
     /// Truncates to the space available, so an over-long payload can never
@@ -571,29 +557,31 @@ mod tests {
         assert_eq!(buffer[1], 0);
     }
 
+    /// The declared length byte must always equal the number of payload bytes
+    /// actually written — a client reads the former and trusts it.
     #[test]
-    fn payload_len_agrees_with_what_encode_writes() {
+    fn the_declared_length_always_matches_the_bytes_written() {
         let samples = [(1.0f32, 0u32); 3];
         let responses = [
-            Response::SampleBatteryVoltage(4_000),
-            Response::WeightMeasurement(&samples),
-            Response::CalibrationFactor(0.08),
-            Response::CalibrationPoint(1.0, 2.0),
-            Response::LowPowerWarning,
-            Response::AppVersion(b"2.0.4"),
-            Response::ProgressorId([0; DEVICE_ID_SIZE]),
-            Response::RfdPeak,
-            Response::RfdPeakSeries,
+            (Response::SampleBatteryVoltage(4_000), 4),
+            (Response::WeightMeasurement(&samples), 24),
+            (Response::CalibrationFactor(0.08), 4),
+            (Response::CalibrationPoint(1.0, 2.0), 8),
+            (Response::LowPowerWarning, 0),
+            (Response::AppVersion(b"2.0.4"), 5),
+            (Response::ProgressorId([0; DEVICE_ID_SIZE]), DEVICE_ID_SIZE),
+            (Response::RfdPeak, 0),
+            (Response::RfdPeakSeries, 0),
         ];
         let mut buffer = [0u8; 64];
-        for response in responses {
+        for (response, expected) in responses {
             let written = response.encode(&mut buffer);
+            assert_eq!(written - HEADER_SIZE, expected, "{response:?} payload size");
             assert_eq!(
+                buffer[1] as usize,
                 written - HEADER_SIZE,
-                response.payload_len(),
-                "{response:?} length mismatch"
+                "{response:?} declared length must match what was written"
             );
-            assert_eq!(buffer[1] as usize, response.payload_len());
         }
     }
 
