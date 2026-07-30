@@ -17,10 +17,20 @@ use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
 use esp_hal::time;
 use trouble_host::types::gatt_traits::{AsGatt, FromGatt, FromGattError};
 
-/// Size of the channel used to send data points
-const DATA_POINT_COMMAND_CHANNEL_SIZE: usize = 80;
+/// Depth of the data-point queue, in notifications.
+///
+/// This is a ring buffer of whole `DataPoint`s, so its cost scales with the
+/// packet size: at 22 samples per packet an entry is 178 bytes, and static SRAM
+/// on the C3 is not free.
+///
+/// Eight entries is half a second of backlog at the nominal 16 packets/s. That
+/// is deliberately shallow. A deeper queue does not make the link faster — it
+/// just stores force readings until they are too stale to show anyone, while
+/// costing kilobytes. If BLE cannot keep up, the honest response is to drop old
+/// samples and let the timestamps show the gap, not to hoard them.
+const DATA_POINT_QUEUE_DEPTH: usize = 8;
 /// Channel used to send data points
-pub type DataPointChannel = Channel<NoopRawMutex, DataPoint, DATA_POINT_COMMAND_CHANNEL_SIZE>;
+pub type DataPointChannel = Channel<NoopRawMutex, DataPoint, DATA_POINT_QUEUE_DEPTH>;
 
 /// Number of samples packed into each BLE measurement packet.
 pub use crate::rates::SAMPLES_PER_PACKET;
@@ -421,9 +431,45 @@ impl DataPoint {
         }
     }
 
-    /// Send data point to the channel.
+    /// Queue a data point, waiting for room if the queue is full.
+    ///
+    /// Use this for **control responses** — battery voltage, calibration factor
+    /// and points, the test-mode report. They are answers to a specific request,
+    /// there are few of them, and a dropped one looks to the client like a
+    /// command that silently did nothing. Waiting is correct: the sender is not
+    /// on the acquisition path.
     pub async fn send(self, channel: &'static DataPointChannel) {
         channel.send(self).await;
+    }
+
+    /// Queue a measurement packet without ever blocking, dropping the oldest
+    /// queued packet if the queue is full.
+    ///
+    /// Measurement data must **never** block the acquisition loop. That loop is
+    /// paced by the ADC's data-ready signal, so any time spent waiting here is
+    /// time not spent reading conversions — and because reported timestamps are
+    /// derived from the resampler's output counter rather than from the clock, a
+    /// stall would emit *contiguous* timestamps across a *discontinuous* signal.
+    /// The waveform would come back time-compressed with nothing to show for it.
+    ///
+    /// Dropping is the honest failure mode instead: the client sees a jump in
+    /// the microsecond timestamps exactly where data went missing, which is
+    /// detectable, whereas silent time compression is not. Dropping the oldest
+    /// rather than the newest keeps a live force display current.
+    ///
+    /// Returns `true` if a packet had to be discarded.
+    pub fn try_send_measurement(self, channel: &'static DataPointChannel) -> bool {
+        // `TrySendError::Full` hands the packet back, so the common path costs
+        // no copy beyond the move into the queue.
+        let Err(embassy_sync::channel::TrySendError::Full(packet)) = channel.try_send(self) else {
+            return false;
+        };
+        // Full: make room by discarding the stalest packet, then retry. This
+        // function has no `await` point, so on a cooperative executor no other
+        // task can run between the receive and the send and steal the slot.
+        let _ = channel.try_receive();
+        let _ = channel.try_send(packet);
+        true
     }
 
     /// Create a weight measurement data point

@@ -512,6 +512,9 @@ async fn measurement_task(
     // two rates can differ.
     let mut decimator = Decimator::new(ADC_RATE_HZ, REPORT_RATE_HZ);
     let mut last_epoch = 0u32;
+    // Packets discarded because BLE could not keep up. Reported rather than
+    // hidden: a gap in the timestamps is the client's only other clue.
+    let mut dropped_packets = 0u32;
 
     loop {
         // Get current device state
@@ -529,6 +532,13 @@ async fn measurement_task(
         if epoch != last_epoch {
             decimator.reset();
             measurement_buffer.clear();
+            if dropped_packets > 0 {
+                warn!(
+                    "Previous run dropped {} packet(s): BLE could not keep up with {} Hz reporting",
+                    dropped_packets, REPORT_RATE_HZ
+                );
+                dropped_packets = 0;
+            }
             last_epoch = epoch;
         }
 
@@ -575,10 +585,11 @@ async fn measurement_task(
 
         match status {
             MeasurementTaskStatus::Disabled => {
+                // Flush whatever partial batch the last run left behind.
                 if !measurement_buffer.is_empty() {
                     let packet = DataPoint::weight_measurement(&measurement_buffer);
                     measurement_buffer.clear();
-                    packet.send(channel).await;
+                    packet.try_send_measurement(channel);
                 }
             }
             MeasurementTaskStatus::Tare => {
@@ -622,7 +633,11 @@ async fn measurement_task(
                 if measurement_buffer.is_full() {
                     let packet = DataPoint::weight_measurement(&measurement_buffer);
                     measurement_buffer.clear();
-                    packet.send(channel).await;
+                    // Never await here: blocking would stall acquisition and
+                    // silently time-compress the reported waveform.
+                    if packet.try_send_measurement(channel) {
+                        dropped_packets = dropped_packets.saturating_add(1);
+                    }
                 }
             }
             MeasurementTaskStatus::Calibration(weight) => {
