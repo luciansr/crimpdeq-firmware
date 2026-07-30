@@ -88,15 +88,16 @@ default is the bit-banged HX711 (upstream behavior). `crates/firmware/src/sensor
 the concrete driver and the BLE packet size; register-based drivers live in
 `crates/core::sensor` (host-tested with a mock bus).
 
-| Sensor  | Feature          | Bus  | Firmware pins                          | Rate feature(s)                          | Samples/packet |
-| ------- | ---------------- | ---- | -------------------------------------- | ---------------------------------------- | -------------- |
-| HX711   | `sensor-hx711`   | GPIO | clk GPIO5, data GPIO4                   | fixed (~80 Hz)                           | 5              |
-| NAU7802 | `sensor-nau7802` | I2C  | SDA GPIO6, SCL GPIO7                    | `nau-rate-80` (default) / `nau-rate-320` | 5 / 20         |
-| ADS1220 | `sensor-ads1220` | SPI  | SCK 8, MISO 9, MOSI 10, CS 4, DRDY 5   | `ads-rate-90` (default) / `ads-rate-1000` | 5 / 22        |
+| Sensor  | Feature          | Bus  | Firmware pins                          | Rate feature(s)                           | ADC rate   |
+| ------- | ---------------- | ---- | -------------------------------------- | ----------------------------------------- | ---------- |
+| HX711   | `sensor-hx711`   | GPIO | clk GPIO5, data GPIO4                   | fixed                                     | ~80 Hz     |
+| NAU7802 | `sensor-nau7802` | I2C  | SDA GPIO6, SCL GPIO7                    | `nau-rate-80` (default) / `nau-rate-320`  | 80 / 320   |
+| ADS1220 | `sensor-ads1220` | SPI  | SCK 8, MISO 9, MOSI 10, CS 4, DRDY 5   | `ads-rate-90` (default) / `ads-rate-1000` | 90 / 1000  |
+| Mock    | `test-mode`      | none | none                                    | `mock-rate-80` (default) / `250` / `320` / `1000` | 80–1000 |
 
-The ADS1220 is wired ratiometrically (reference = bridge excitation on REFP0/REFN0). Faster rates
-pack more samples per BLE packet so the radio wakes less often, while each packet still fits inside
-a single ATT notification (no L2CAP fragmentation).
+The ADS1220 is wired ratiometrically (reference = bridge excitation on REFP0/REFN0). It runs in
+**normal mode only** — register 1 pins `MODE = 0b00` explicitly, capping the rate ladder at
+1000 SPS; turbo mode is deliberately not used.
 
 ```bash
 # NAU7802 at 320 SPS on the XIAO
@@ -107,10 +108,213 @@ cargo +nightly build --release --no-default-features \
   --features board-xiao-esp32c3,sensor-ads1220,ads-rate-1000
 ```
 
+## ADC rate vs. report rate
+
+**The ADC acquisition rate and the rate reported to the Tindeq API are independent.**
+`crates/firmware/src/rates.rs` resolves both at compile time and
+`crimpdeq_core::resample::Decimator` bridges them.
+
+Every sensor — real or mocked — feeds **one** chain:
+
+```
+sensor.read_raw() -> i32   →   Decimator::push()   →   to_kg()   →   packet
+   (at the ADC rate)          (integer averaging)    (at the report rate)
+```
+
+Three properties this buys, all of which are easy to get wrong:
+
+- **Averaging, not sample-dropping.** Every input sample in an output bin is summed
+  and divided once. For white ADC noise that is the maximum-likelihood mean, so
+  noise falls by `sqrt(ratio)`; naive decimation would instead fold out-of-band
+  noise straight into the measurement band. The limitation is narrowband
+  interference — a box filter's first sidelobe is only −13 dB. If mains hum ever
+  shows up, the cheap fix is a second accumulator stage (sinc²); it is not built.
+- **Integers until the last moment.** The C3 is RV32IMC with no FPU, so `f32` is
+  software-emulated. Accumulating in `i64` means the raw→kg conversion happens once
+  per *reported* sample rather than per *acquired* one.
+- **Counter-derived timestamps.** Each stamp is `(2n+1) × 1e6 / (2 × report_rate)`
+  in `u64` — exact, monotonic, jitter-free, and drift-free even at rates whose
+  period is not a whole number of microseconds (the ADS1220's 90 SPS). The stamp
+  marks the **centre** of the averaging window, which is the honest instant for an
+  averaged bin.
+
+### The integer-ratio rule
+
+The report rate **must divide the ADC rate exactly**. Uniform averaging windows
+mean every reported sample carries the same noise bandwidth and the same effective
+filter; a fractional ratio would vary both. Invalid pairs are a `compile_error!`
+naming the rates that do work.
+
+| ADC rate | Valid report rates (besides `native`) |
+| -------- | ------------------------------------- |
+| 80 Hz    | 80, 40 |
+| 90 Hz    | **none** — `native` (90 Hz) only |
+| 250 Hz   | 250, 125 |
+| 320 Hz   | 320, 160, 80, 40 |
+| 1000 Hz  | 1000, 500, 250, 125, 40 |
+
+Notably **1000 → 80 is rejected** (ratio 12.5), as are 1000 → 160 and 1000 → 320.
+For Tindeq-compatible reporting from a 1000 Hz ADC, use `report-rate-250`.
+
+### Defaults and packet sizing
+
+`report-rate-native` — report at the ADC rate, ratio 1 — is the default, so **every
+build behaves exactly as it did before the resampler existed**. The default build
+(HX711) resolves to 80 Hz, which is what a real Progressor reports at.
+
+`SAMPLES_PER_PACKET` derives from the **report** rate (not the ADC rate), targeting
+~16 packets/s and capped at 22 so a packet still fits one ATT notification
+(22 × 8 + 2 = 178 bytes, inside iOS's 182-byte payload).
+
+| Report rate | Samples/packet | Packets/s | Latency |
+| ----------- | -------------- | --------- | ------- |
+| 40 Hz  | 2  | 20   | 50 ms |
+| **80 Hz** (default) | **5** | **16** | **62.5 ms** |
+| 90 Hz  | 5  | 18   | 55 ms |
+| 125 Hz | 7  | 17.9 | 56 ms |
+| 160 Hz | 10 | 16   | 62.5 ms |
+| 250 Hz | 15 | 16.7 | 60 ms |
+| 320 Hz | 20 | 16   | 62.5 ms |
+| 500 Hz | 22 | 22.7 | 44 ms |
+| 1000 Hz| 22 | 45.5 | 22 ms |
+
+Const assertions pin 80→5, 90→5, 320→20 and 1000→22 so the shipped configurations
+cannot drift.
+
+**API compatibility:** the real Tindeq Progressor reports at 80 Hz and third-party
+apps are written against that. Treat anything above as opt-in and verify it — see
+[`docs/testing/phone-apps.md`](docs/testing/phone-apps.md).
+
+### Queueing
+
+The data-point queue is an `embassy_sync::Channel` ring buffer, 8 entries deep
+(~0.5 s at 16 packets/s). Measurement packets use a **non-blocking** send that
+discards the oldest packet under backpressure and counts the drops. Blocking there
+would stall the acquisition loop, and because timestamps come from a counter rather
+than a clock, a stall would emit contiguous timestamps across a discontinuous
+signal — silently time-compressing the waveform. Dropping makes the loss visible as
+a timestamp gap instead. Control responses keep the blocking send; they answer a
+specific request and must not be dropped.
+
+## Test mode (mocked ADC)
+
+A supported, first-class feature — documented, host-tested and built in CI — for
+validating the software end of the system with **no load cell and no ADC attached**.
+
+It cannot be enabled by accident: `test-mode` counts as a **sensor selection**, so
+it is mutually exclusive with every `sensor-*` feature. Adding the flag to a
+default build is a compile error; you have to drop the real sensor explicitly.
+Startup also logs a banner at `error` level, and the status LED shows magenta.
+
+```bash
+cd crates/firmware
+
+# Simplest: mock at 80 Hz, reporting at 80 Hz
+cargo +nightly run --release --no-default-features \
+  --features board-xiao-esp32c3,test-mode,status-led
+
+# 1000 Hz acquisition decimated 4:1 to a 250 Hz report rate
+cargo +nightly run --release --no-default-features \
+  --features board-xiao-esp32c3,test-mode,mock-rate-1000,report-rate-250,status-led
+```
+
+The mock implements the same `LoadCell` trait as the real drivers and generates
+**raw counts** through the inverse calibration, so tare and calibration commands
+drive the real flash-backed `Calibration<S>` path and the same resample chain — not
+a parallel one.
+
+### Waveforms
+
+| Shape | Selector | Description |
+| ----- | -------- | ----------- |
+| Constant | 0 | Steady load at `offset` |
+| Sine | 1 | `offset + amplitude·sin(2πft)` |
+| Ramp | 2 | Sawtooth, `offset` → `offset + amplitude` |
+| Step | 3 | Square wave between the two levels |
+| Chirp | 4 | Linear sweep `frequency` → `chirp_end` over `period` |
+| Hangboard | 5 | Rise → plateau with 9 Hz tremor and fatigue sag → release → rest |
+| Table | 6 | Linear replay of an embedded `(ms, kg)` curve |
+| Critical force | 7 | 7 s pull / 3 s rest × 24 reps, peak force decaying to 60% |
+
+Defaults: sine, `offset` 25 kg, `amplitude` 20 kg (so 5–45 kg), 1 Hz, noise ±0.05 kg.
+
+**Critical force** is the protocol test: each rep rises in ~0.4 s (≈170 kg/s peak
+RFD, in the range a real maximal pull produces), holds for 7 s with tremor, releases,
+then rests 3 s. Peak force decays exponentially across reps toward 60% of the first,
+which is the fatigue curve the test exists to measure; after 24 reps it restarts.
+
+### Changing the waveform at runtime
+
+Reflashing to change a waveform is painful, so waveform, amplitude, offset,
+frequency, chirp end, period and noise are all settable live over **vendor control
+opcode `0x7F`**. The rates stay compile-time — they size buffers and are the thing
+being tested as a *build* configuration.
+
+The opcode is compiled out entirely when `test-mode` is off: the `ControlOpCode`
+enum has no such variant, so `0x7F` falls through the existing unknown-opcode path
+and the production API surface is byte-identical.
+
+```bash
+cd tools/ble_test_client
+pip install -r requirements.txt
+
+python crimpdeq_client.py info                                    # is this a test build?
+python crimpdeq_client.py waveform --shape sine --frequency 3 --amplitude 20 --offset 0
+python crimpdeq_client.py measure --seconds 20 --frequency 3      # did the tone survive?
+python crimpdeq_client.py waveform --shape critical-force --amplitude 45 --noise 0.3
+python crimpdeq_client.py matrix                                  # sweep every waveform
+```
+
+By hand in nRF Connect, write to the Control Point: `7F0101` selects sine, `7F09`
+asks the device to report its configuration. Full byte tables are in
+[`docs/testing/nrf-connect.md`](docs/testing/nrf-connect.md).
+
+## Status LED
+
+Optional `status-led` feature: one WS2812-family LED driven from the **RMT**
+peripheral (bit-banging sub-microsecond pulses from an embassy task is not
+possible, and Espressif's `esp-hal-smartled` requires `esp-hal ~1.0`, so it does
+not build against the 1.1.1 pinned here).
+
+Default pin **GPIO21 (XIAO D6)** — free in every sensor combination, no strapping
+role. `status-led-gpio2` moves it to GPIO2 (D0), which needs an external 10 kΩ
+pull-up to 3V3 because GPIO2 is a strapping pin with no internal pull. Wiring,
+power figures and the 3V3 supply caveat are in
+[`docs/hardware/status-led.md`](docs/hardware/status-led.md).
+
+| State | Colour |
+| ----- | ------ |
+| Booting | white, fast blink |
+| **Test mode** | **magenta** |
+| Advertising | blue, slow breathing |
+| Connected, idle | green, steady |
+| Measuring | green → yellow → red; hue **and** brightness track the load |
+| Low battery | amber, double blink |
+| Fault | red, double blink |
+
+The colour model lives in `crimpdeq_core::status` and is host-tested — including a
+test that no operational state can ever collide with the test-mode magenta.
+Brightness is capped at 24/255 by default (~2–3 mA); the LED is blanked before deep
+sleep.
+
 ## Hardware / wiring
 
 Connection manuals (LiPo + switch + ESP32-C3 + ADC + load cell + battery divider) live
-in [`docs/hardware/`](docs/hardware/README.md).
+in [`docs/hardware/`](docs/hardware/README.md), plus
+[`status-led.md`](docs/hardware/status-led.md) for the indicator LED.
+
+## Testing and flashing
+
+- [`docs/flashing-xiao.md`](docs/flashing-xiao.md) — `espflash` vs `probe-rs` on a
+  bare XIAO over USB-C, and how to turn `defmt` logging on.
+- [`docs/testing/nrf-connect.md`](docs/testing/nrf-connect.md) — driving the device
+  by hand: advertising layout, UUIDs, the exact hex for every command, and how to
+  decode a notification byte by byte.
+- [`docs/testing/phone-apps.md`](docs/testing/phone-apps.md) — Tindeq and Frez Dyno
+  checklists, and what breaks as the report rate rises above 80 Hz.
+- [`tools/ble_test_client/`](tools/ble_test_client/README.md) — host client that
+  measures the observed report rate, timestamp jitter, dropped packets and whether
+  a generated tone survives the resampler.
 
 ## Roadmap (multi-sensor support)
 
