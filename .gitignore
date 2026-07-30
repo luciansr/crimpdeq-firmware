@@ -66,3 +66,6 @@ hardware/**/*.csv
 
 # Cursor
 .cursor/rules/rust-verification.mdc
+
+# Local agent/editor state
+.claude/

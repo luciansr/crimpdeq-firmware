@@ -9,6 +9,8 @@
 
 pub mod battery;
 pub mod calibration;
+pub mod progressor;
+pub mod resample;
 pub mod sensor;
 
 #[cfg(test)]

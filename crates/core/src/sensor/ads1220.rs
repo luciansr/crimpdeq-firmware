@@ -44,12 +44,36 @@ pub enum Gain {
     X128 = 7,
 }
 
-/// Output data rate (samples per second, normal mode).
+/// `MODE[1:0]` in configuration register 1 — the modulator clock, which scales
+/// the whole data-rate ladder.
+///
+/// The driver runs in normal mode only. Turbo (`0b10`, 512 kHz modulator) would
+/// double every rate to a 2000 SPS maximum, but it also doubles the analog power
+/// and halves the per-sample settling, and this design deliberately tops out at
+/// 1000 SPS. The field is still written explicitly so register 1 is fully
+/// specified rather than relying on a reset default.
+const MODE_NORMAL: u8 = 0b00;
+
+/// Output data rate (samples per second), as the `DR[2:0]` code producing it.
+///
+/// Normal mode only — see [`MODE_NORMAL`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SampleRate {
+    /// 90 SPS: `DR = 0b010`.
     Sps90 = 0b010,
+    /// 1000 SPS: `DR = 0b110` — the fastest rate the driver allows.
     Sps1000 = 0b110,
+}
+
+impl SampleRate {
+    /// Nominal samples per second, for the acquisition→report rate maths.
+    pub const fn samples_per_second(self) -> u32 {
+        match self {
+            SampleRate::Sps90 => 90,
+            SampleRate::Sps1000 => 1000,
+        }
+    }
 }
 
 /// Compile-time ADS1220 configuration.
@@ -75,9 +99,10 @@ fn reg0_byte(gain: Gain) -> u8 {
     (gain as u8) << 1
 }
 
-/// Register 1: data rate in bits 7:5, normal mode, continuous conversion (CM = 1).
+/// Register 1: `DR[2:0]` in bits 7:5, `MODE[1:0]` in bits 4:3, continuous
+/// conversion (`CM` = 1, bit 2); `TS` and `BCS` stay off.
 fn reg1_byte(rate: SampleRate) -> u8 {
-    ((rate as u8) << 5) | 0x04
+    ((rate as u8) << 5) | (MODE_NORMAL << 3) | 0x04
 }
 
 /// Errors returned by the ADS1220 driver.
@@ -159,7 +184,7 @@ where
     }
 
     /// Poll the data-ready pin, then clock out the 24-bit result.
-    async fn read_raw(&mut self) -> Result<i32, Ads1220Error<SpiE, PinE>> {
+    async fn read_conversion(&mut self) -> Result<i32, Ads1220Error<SpiE, PinE>> {
         for _ in 0..DATA_READY_POLL_ATTEMPTS {
             if self.drdy.is_low().map_err(Ads1220Error::Pin)? {
                 let mut buffer = [0u8; 3];
@@ -177,7 +202,7 @@ where
     async fn average_raw(&mut self, samples: usize) -> Result<f32, Ads1220Error<SpiE, PinE>> {
         let mut total = 0.0f32;
         for _ in 0..samples {
-            total += self.read_raw().await? as f32;
+            total += self.read_conversion().await? as f32;
         }
         Ok(total / samples as f32)
     }
@@ -194,15 +219,18 @@ where
 {
     type Error = Ads1220Error<SpiE, PinE>;
 
+    async fn read_raw(&mut self) -> Result<i32, Self::Error> {
+        self.read_conversion().await
+    }
+
+    fn to_kg(&self, raw: i32) -> f32 {
+        self.calibration.to_kg(raw)
+    }
+
     async fn tare(&mut self) -> Result<(), Self::Error> {
         let average = self.average_raw(TARING_SAMPLES).await?;
         self.calibration.set_tare(average as i32);
         Ok(())
-    }
-
-    async fn read_calibrated(&mut self) -> Result<f32, Self::Error> {
-        let raw = self.read_raw().await?;
-        Ok(self.calibration.to_kg(raw))
     }
 
     async fn perform_calibration(&mut self) -> Result<f32, Self::Error> {
@@ -271,8 +299,30 @@ mod tests {
         assert_eq!(REG2_RATIOMETRIC, 0x40);
     }
 
+    /// Register 1 is `DR[2:0] << 5 | MODE[1:0] << 3 | CM << 2 | TS << 1 | BCS`
+    /// (ADS1220 datasheet, configuration register 1). Pin every field, so a
+    /// future rate addition cannot silently disturb the mode or conversion bits.
     #[test]
-    fn read_raw_waits_for_drdy_then_clocks_out_the_sample() {
+    fn register_one_fields_match_the_datasheet_layout() {
+        for (rate, dr, sps) in [
+            (SampleRate::Sps90, 0b010u8, 90u32),
+            (SampleRate::Sps1000, 0b110, 1000),
+        ] {
+            let byte = reg1_byte(rate);
+            assert_eq!(byte >> 5, dr, "DR bits for {rate:?}");
+            assert_eq!(
+                (byte >> 3) & 0b11,
+                MODE_NORMAL,
+                "MODE must stay normal for {rate:?}"
+            );
+            assert_eq!((byte >> 2) & 0b1, 1, "CM (continuous) for {rate:?}");
+            assert_eq!(byte & 0b11, 0, "TS/BCS must stay off for {rate:?}");
+            assert_eq!(rate.samples_per_second(), sps);
+        }
+    }
+
+    #[test]
+    fn read_conversion_waits_for_drdy_then_clocks_out_the_sample() {
         // DRDY high (not ready) then low (ready).
         let drdy = PinMock::new(&[
             PinTransaction::get(PinState::High),
@@ -284,7 +334,7 @@ mod tests {
             SpiTransaction::transaction_end(),
         ]);
         let mut dev = device(spi, drdy);
-        let raw = pollster::block_on(dev.read_raw()).unwrap();
+        let raw = pollster::block_on(dev.read_conversion()).unwrap();
         assert_eq!(raw, 0x0012_3456);
         dev.spi.done();
         dev.drdy.done();

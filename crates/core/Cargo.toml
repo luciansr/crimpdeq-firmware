@@ -5,10 +5,20 @@ edition     = "2024"
 license     = "MIT OR Apache-2.0"
 description = "Host-testable, hardware-agnostic core logic for the Crimpdeq firmware"
 
+[features]
+# The synthetic load cell and the vendor control opcode behind the firmware's
+# test mode. Default-on so the repo-root `cargo test` covers it with no flags;
+# the firmware depends on this crate with `default-features = false` and opts in
+# only under its own `test-mode`, so a production build compiles neither the
+# mock nor `libm`, and `ControlOpCode` has no vendor variant at all.
+default   = ["test-mode"]
+test-mode = ["dep:libm"]
+
 [dependencies]
 embedded-hal = "1.0.0"
 embedded-hal-async = "1.0.0"
 embedded-storage = "0.3.1"
+libm = { version = "0.2.11", optional = true }
 
 [dev-dependencies]
 embedded-hal-mock = { version = "0.11.1", default-features = false, features = [

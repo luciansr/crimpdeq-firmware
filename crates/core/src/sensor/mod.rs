@@ -7,7 +7,11 @@
 //! driver but implements the same trait.
 
 pub mod ads1220;
+#[cfg(feature = "test-mode")]
+pub mod mock;
 pub mod nau7802;
+#[cfg(feature = "test-mode")]
+pub mod waveform;
 
 /// Assemble three big-endian bytes (MSB first) from a 24-bit ADC into a
 /// sign-extended [`i32`]. Shared by the register-based drivers.
@@ -20,34 +24,41 @@ pub(crate) fn assemble_i24(bytes: [u8; 3]) -> i32 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::assemble_i24;
-
-    #[test]
-    fn assemble_i24_sign_extends() {
-        assert_eq!(assemble_i24([0x12, 0x34, 0x56]), 0x0012_3456);
-        assert_eq!(assemble_i24([0x00, 0x00, 0x00]), 0);
-        assert_eq!(assemble_i24([0xFF, 0xFF, 0xFF]), -1);
-        assert_eq!(assemble_i24([0x80, 0x00, 0x00]), -8_388_608);
-    }
-}
-
 /// A load-cell ADC the firmware can drive uniformly.
 ///
 /// Calibration (fit, tare, persisted factor, raw→kg) is shared across drivers
 /// via [`crate::calibration::Calibration`]; each implementor only has to talk to
 /// its own hardware.
+///
+/// The measurement pipeline is built on [`read_raw`](LoadCell::read_raw) plus
+/// [`to_kg`](LoadCell::to_kg) rather than on `read_calibrated`, so the firmware
+/// can decimate raw counts in integer arithmetic and pay for the raw→kg
+/// conversion once per *reported* sample instead of once per *acquired* one —
+/// see [`crate::resample`]. `read_calibrated` remains as the convenience
+/// composition of the two.
 #[allow(async_fn_in_trait)]
 pub trait LoadCell {
     /// Driver-specific error (bus faults, timeouts, calibration errors).
     type Error: core::fmt::Debug;
 
+    /// Read one raw, untared ADC sample, in counts.
+    ///
+    /// Waits for the converter to signal a fresh conversion, so calling this in
+    /// a loop paces the caller at the ADC's acquisition rate.
+    async fn read_raw(&mut self) -> Result<i32, Self::Error>;
+
+    /// Convert an untared raw reading to kilograms with the current tare and
+    /// calibration factor.
+    fn to_kg(&self, raw: i32) -> f32;
+
     /// Zero the scale by averaging several no-load readings.
     async fn tare(&mut self) -> Result<(), Self::Error>;
 
     /// Read one calibrated measurement, in kilograms.
-    async fn read_calibrated(&mut self) -> Result<f32, Self::Error>;
+    async fn read_calibrated(&mut self) -> Result<f32, Self::Error> {
+        let raw = self.read_raw().await?;
+        Ok(self.to_kg(raw))
+    }
 
     /// Collect one averaged raw sample for a calibration point.
     async fn perform_calibration(&mut self) -> Result<f32, Self::Error>;
@@ -70,4 +81,17 @@ pub trait LoadCell {
 
     /// Put the ADC into its low-power state before sleep.
     async fn power_down(&mut self) -> Result<(), Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assemble_i24;
+
+    #[test]
+    fn assemble_i24_sign_extends() {
+        assert_eq!(assemble_i24([0x12, 0x34, 0x56]), 0x0012_3456);
+        assert_eq!(assemble_i24([0x00, 0x00, 0x00]), 0);
+        assert_eq!(assemble_i24([0xFF, 0xFF, 0xFF]), -1);
+        assert_eq!(assemble_i24([0x80, 0x00, 0x00]), -8_388_608);
+    }
 }

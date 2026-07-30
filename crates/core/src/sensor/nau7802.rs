@@ -69,6 +69,19 @@ pub enum SampleRate {
     Sps320 = 7,
 }
 
+impl SampleRate {
+    /// Nominal samples per second, for the acquisition→report rate maths.
+    pub const fn samples_per_second(self) -> u32 {
+        match self {
+            SampleRate::Sps10 => 10,
+            SampleRate::Sps20 => 20,
+            SampleRate::Sps40 => 40,
+            SampleRate::Sps80 => 80,
+            SampleRate::Sps320 => 320,
+        }
+    }
+}
+
 /// Compile-time NAU7802 configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -220,7 +233,7 @@ where
     }
 
     /// Poll until a sample is ready, then read the 24-bit result.
-    async fn read_raw(&mut self) -> Result<i32, Nau7802Error<E>> {
+    async fn read_conversion(&mut self) -> Result<i32, Nau7802Error<E>> {
         for _ in 0..DATA_READY_POLL_ATTEMPTS {
             if self.read_reg(REG_PU_CTRL).await? & PU_CTRL_CR != 0 {
                 let mut buffer = [0u8; 3];
@@ -238,7 +251,7 @@ where
     async fn average_raw(&mut self, samples: usize) -> Result<f32, Nau7802Error<E>> {
         let mut total = 0.0f32;
         for _ in 0..samples {
-            total += self.read_raw().await? as f32;
+            total += self.read_conversion().await? as f32;
         }
         Ok(total / samples as f32)
     }
@@ -258,15 +271,18 @@ where
 {
     type Error = Nau7802Error<E>;
 
+    async fn read_raw(&mut self) -> Result<i32, Self::Error> {
+        self.read_conversion().await
+    }
+
+    fn to_kg(&self, raw: i32) -> f32 {
+        self.calibration.to_kg(raw)
+    }
+
     async fn tare(&mut self) -> Result<(), Self::Error> {
         let average = self.average_raw(TARING_SAMPLES).await?;
         self.calibration.set_tare(average as i32);
         Ok(())
-    }
-
-    async fn read_calibrated(&mut self) -> Result<f32, Self::Error> {
-        let raw = self.read_raw().await?;
-        Ok(self.calibration.to_kg(raw))
     }
 
     async fn perform_calibration(&mut self) -> Result<f32, Self::Error> {
@@ -332,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn read_raw_polls_for_ready_then_reads_result() {
+    fn read_conversion_polls_for_ready_then_reads_result() {
         let expected = [
             // First poll: data not ready.
             I2cTransaction::write_read(DEFAULT_ADDRESS, vec![REG_PU_CTRL], vec![0x00]),
@@ -342,7 +358,7 @@ mod tests {
             I2cTransaction::write_read(DEFAULT_ADDRESS, vec![REG_ADCO_B2], vec![0x12, 0x34, 0x56]),
         ];
         let mut dev = device(I2cMock::new(&expected));
-        let raw = pollster::block_on(dev.read_raw()).unwrap();
+        let raw = pollster::block_on(dev.read_conversion()).unwrap();
         assert_eq!(raw, 0x0012_3456);
         dev.i2c.done();
     }
