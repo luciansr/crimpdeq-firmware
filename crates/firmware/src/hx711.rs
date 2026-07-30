@@ -209,6 +209,20 @@ impl<'d> Hx711<'d> {
 impl LoadCell for Hx711<'_> {
     type Error = Hx711Error;
 
+    /// Waits for the next conversion and returns it, untared.
+    ///
+    /// This is what paces the measurement loop: the HX711 pulls its data pin low
+    /// when a conversion is ready, so awaiting it runs the caller at the chip's
+    /// nominal 80 SPS without a timer.
+    async fn read_raw(&mut self) -> Result<i32, Hx711Error> {
+        self.read_raw_value().await
+    }
+
+    /// Applies the current tare and calibration factor to a raw reading.
+    fn to_kg(&self, raw: i32) -> f32 {
+        self.calibration.to_kg(raw)
+    }
+
     /// Tares the sensor by measuring the average of several readings.
     async fn tare(&mut self) -> Result<(), Hx711Error> {
         debug!("Taring the scale");
@@ -216,12 +230,6 @@ impl LoadCell for Hx711<'_> {
         self.calibration.set_tare(average as i32);
         debug!("Tare value set to: {}", self.calibration.tare());
         Ok(())
-    }
-
-    /// Reads a calibrated value, in kg.
-    async fn read_calibrated(&mut self) -> Result<f32, Hx711Error> {
-        let raw = self.read_raw_value().await?;
-        Ok(self.calibration.to_kg(raw))
     }
 
     /// Collect one averaged raw sample for a calibration point.

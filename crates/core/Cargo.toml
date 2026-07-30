@@ -11,8 +11,11 @@ description = "Host-testable, hardware-agnostic core logic for the Crimpdeq firm
 # the firmware depends on this crate with `default-features = false` and opts in
 # only under its own `test-mode`, so a production build compiles neither the
 # mock nor `libm`, and `ControlOpCode` has no vendor variant at all.
-default   = ["test-mode"]
+default   = ["status-led", "test-mode"]
 test-mode = ["dep:libm"]
+# Colour model for the optional status LED. Same arrangement: default-on for the
+# host test run, opted into explicitly by the firmware's own `status-led`.
+status-led = []
 
 [dependencies]
 embedded-hal = "1.0.0"

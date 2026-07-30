@@ -16,10 +16,10 @@
 //!
 //! The honest limitation is narrowband interference. The box response is a
 //! `sinc`, whose first sidelobe is only −13 dB, so a tone that lands there folds
-//! back into band barely attenuated (at 2000 → 80 Hz, 50 Hz mains folds to 30 Hz
-//! at about −6.5 dB). If that ever shows up on real hardware the cheap upgrade is
-//! a second accumulator stage (sinc², −26 dB sidelobe) — still integer-only, at
-//! the cost of more passband droop. That is deliberately not built yet.
+//! back into band barely attenuated (at 1000 → 40 Hz, 50 Hz mains folds into the
+//! band at about −6 dB). If that ever shows up on real hardware the cheap upgrade
+//! is a second accumulator stage (sinc², −26 dB sidelobe) — still integer-only,
+//! at the cost of more passband droop. That is deliberately not built yet.
 //!
 //! # Why integers
 //!
@@ -219,12 +219,13 @@ mod tests {
         for &(input, output, step) in &[
             (80u32, 80u32, 12_500u32),
             (320, 80, 12_500),
-            (1000, 250, 4_000),
-            (2000, 1000, 1_000),
-            (2000, 250, 4_000),
-            (2000, 80, 12_500),
+            (320, 160, 6_250),
             (320, 320, 3_125),
-            (2000, 2000, 500),
+            (1000, 250, 4_000),
+            (1000, 500, 2_000),
+            (1000, 1000, 1_000),
+            (1000, 40, 25_000),
+            (250, 250, 4_000),
         ] {
             let mut dec = Decimator::new(input, output);
             assert!(dec.output_period_is_whole_us());
@@ -283,9 +284,9 @@ mod tests {
 
     #[test]
     fn accumulator_survives_full_scale_input_at_a_large_ratio() {
-        // 25:1 on full-scale 24-bit samples — the worst case we ship
-        // (ADS1220 turbo at 2000 SPS reporting at 80 Hz).
-        let mut dec = Decimator::new(2000, 80);
+        // 25:1 on full-scale 24-bit samples — the largest ratio we ship
+        // (ADS1220 at 1000 SPS reporting at 40 Hz).
+        let mut dec = Decimator::new(1000, 40);
         let full_scale = 8_388_607i32;
         let mut out = None;
         for _ in 0..25 {
@@ -302,16 +303,16 @@ mod tests {
 
     #[test]
     fn a_sine_survives_decimation_at_its_reported_frequency() {
-        // 5 Hz sine sampled at 2000 Hz, decimated to 80 Hz. The tone is well
+        // 5 Hz sine sampled at 320 Hz, decimated to 80 Hz. The tone is well
         // inside the output band, so it must come through with its amplitude
         // essentially intact (box droop at 5/80 is under 0.1 dB).
-        let input_rate = 2000.0f64;
+        let input_rate = 320.0f64;
         let frequency = 5.0f64;
         let amplitude = 100_000.0f64;
-        let mut dec = Decimator::new(2000, 80);
+        let mut dec = Decimator::new(320, 80);
 
         let mut outputs = alloc_vec();
-        for n in 0..2000 {
+        for n in 0..320 {
             let t = n as f64 / input_rate;
             let value = (amplitude * (core::f64::consts::TAU * frequency * t).sin()) as i32;
             if let Some(out) = dec.push(value) {
@@ -332,26 +333,59 @@ mod tests {
         assert!(error < 0.02, "amplitude off by {:.1}%", error * 100.0);
     }
 
+    /// The whole reason this module averages instead of picking every Nth
+    /// sample. Both are run on the same out-of-band tone and compared, so the
+    /// test states the design claim directly rather than asserting a magic
+    /// threshold.
     #[test]
-    fn out_of_band_noise_is_attenuated_not_folded_at_full_amplitude() {
-        // 900 Hz tone sampled at 2000 Hz, decimated to 80. Dropping samples
-        // would alias it into the band at full amplitude; averaging must knock
-        // it down hard (it sits deep in the sinc stopband).
-        let input_rate = 2000.0f64;
+    fn averaging_rejects_out_of_band_tones_that_naive_decimation_aliases() {
+        let input_rate = 1000.0f64;
         let amplitude = 100_000.0f64;
-        let mut dec = Decimator::new(2000, 80);
-        let mut peak = 0.0f64;
-        for n in 0..2000 {
-            let t = n as f64 / input_rate;
-            let value = (amplitude * (core::f64::consts::TAU * 900.0 * t).sin()) as i32;
-            if let Some(out) = dec.push(value) {
-                peak = peak.max((out.raw as f64).abs());
+
+        // Peak output amplitude for a cosine at `frequency`, under each scheme.
+        let peaks = |frequency: f64| {
+            let mut dec = Decimator::new(1000, 250);
+            let mut averaged = 0.0f64;
+            let mut dropped = 0.0f64;
+            for n in 0..1000 {
+                let t = n as f64 / input_rate;
+                let value = (amplitude * (core::f64::consts::TAU * frequency * t).cos()) as i32;
+                if let Some(out) = dec.push(value) {
+                    averaged = averaged.max((out.raw as f64).abs());
+                }
+                // The naive alternative: keep one sample in every four.
+                if n % 4 == 0 {
+                    dropped = dropped.max((value as f64).abs());
+                }
             }
-        }
+            (averaged / amplitude, dropped / amplitude)
+        };
+
+        // A tone exactly at the output rate is a null of the box response, and
+        // the pathological case for sample-dropping: it aliases to DC at full
+        // amplitude, which would read as a large phantom load.
+        let (averaged, dropped) = peaks(250.0);
         assert!(
-            peak < amplitude * 0.1,
-            "out-of-band tone folded back at {:.1}% of full amplitude",
-            peak / amplitude * 100.0
+            dropped > 0.99,
+            "sample-dropping should alias this to full scale, got {dropped:.3}"
+        );
+        assert!(
+            averaged < 0.01,
+            "averaging should null a tone at the output rate, got {averaged:.3}"
+        );
+
+        // Between the nulls the box filter is far weaker — its first sidelobe
+        // is only about -13 dB — but it still beats dropping samples by a wide
+        // margin. 450 Hz lands near that sidelobe: theory says ~14.9%.
+        let (averaged, dropped) = peaks(450.0);
+        assert!(dropped > 0.99, "sample-dropping aliases at full amplitude");
+        assert!(
+            (0.10..0.20).contains(&averaged),
+            "expected the sidelobe near 15%, got {averaged:.3}"
+        );
+        assert!(
+            averaged < dropped / 4.0,
+            "averaging should beat dropping by a wide margin"
         );
     }
 

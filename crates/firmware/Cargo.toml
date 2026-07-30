@@ -21,8 +21,42 @@ nau-rate-320 = []
 ads-rate-90 = []
 ads-rate-1000 = []
 
+# Test mode: a synthetic load cell in place of a real ADC. Counts as a *sensor*
+# selection, so it is mutually exclusive with every `sensor-*` feature — you
+# cannot bolt it onto a production build by adding a flag, you have to drop the
+# real sensor first. Off by default; see `src/sensor.rs` and `CLAUDE.md`.
+test-mode = ["crimpdeq-core/test-mode"]
+# Simulated ADC acquisition rate (defaults to 80 SPS when none is set).
+mock-rate-80 = []
+mock-rate-250 = []
+mock-rate-320 = []
+mock-rate-1000 = []
+
+# BLE report rate, independent of the ADC rate (see `src/rates.rs`). The default
+# is `report-rate-native`: report at the ADC rate, ratio 1, which is exactly what
+# every build did before the resampler existed. The report rate must divide the
+# ADC rate exactly; invalid pairs are a compile error.
+report-rate-native = []
+report-rate-40 = []
+report-rate-80 = []
+report-rate-125 = []
+report-rate-160 = []
+report-rate-250 = []
+report-rate-320 = []
+report-rate-500 = []
+report-rate-1000 = []
+
+# Addressable status LED on the RMT peripheral (see `src/status_led.rs`).
+status-led = ["crimpdeq-core/status-led"]
+# Drive the LED from GPIO2 (XIAO D0) instead of the GPIO21 (D6) default. GPIO2 is
+# an ESP32-C3 strapping pin that must read high at reset and has no internal
+# pull-up, so this needs an external 10k pull-up to 3V3 — see `docs/hardware/`.
+status-led-gpio2 = []
+
 [dependencies]
-crimpdeq-core = { path = "../core" }
+# `default-features = false` keeps the mock, the vendor opcode and `libm` out of
+# production builds; the `test-mode` / `status-led` features above opt back in.
+crimpdeq-core = { path = "../core", default-features = false }
 
 arrayvec = { version = "0.7.6", default-features = false }
 bt-hci = { version = "0.8.1", features = ["defmt"] }

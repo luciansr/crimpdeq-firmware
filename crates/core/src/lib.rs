@@ -12,6 +12,8 @@ pub mod calibration;
 pub mod progressor;
 pub mod resample;
 pub mod sensor;
+#[cfg(feature = "status-led")]
+pub mod status;
 
 #[cfg(test)]
 pub(crate) mod test_util;

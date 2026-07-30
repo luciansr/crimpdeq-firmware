@@ -1,37 +1,49 @@
-//! Sensor selection — exactly one `sensor-*` feature picks the load-cell ADC.
+//! Sensor selection — exactly one sensor feature picks the load-cell source.
 //!
 //! The measurement loop drives whatever `Sensor` resolves to through the core
 //! [`LoadCell`](crimpdeq_core::sensor::LoadCell) trait, so it never mentions a
 //! concrete ADC. The default is the bit-banged HX711 (upstream behavior).
+//!
+//! `test-mode` counts as a sensor choice rather than a modifier, so it is
+//! mutually exclusive with every real driver: a production build cannot acquire
+//! a mocked sensor by adding a flag, only by explicitly dropping the real one.
+//!
+//! The acquisition and report rates live in [`crate::rates`].
 
-// Exactly one sensor must be selected.
+// Exactly one sensor must be selected. Test mode is one of the options, not an
+// addition to them.
 #[cfg(not(any(
     feature = "sensor-hx711",
     feature = "sensor-nau7802",
-    feature = "sensor-ads1220"
+    feature = "sensor-ads1220",
+    feature = "test-mode"
 )))]
-compile_error!("Select a sensor-* feature (sensor-hx711, sensor-nau7802 or sensor-ads1220)");
+compile_error!("Select a sensor (sensor-hx711, sensor-nau7802, sensor-ads1220) or test-mode");
 #[cfg(any(
     all(feature = "sensor-hx711", feature = "sensor-nau7802"),
     all(feature = "sensor-hx711", feature = "sensor-ads1220"),
     all(feature = "sensor-nau7802", feature = "sensor-ads1220"),
 ))]
 compile_error!("Select exactly one sensor-* feature, not several");
+#[cfg(any(
+    all(feature = "test-mode", feature = "sensor-hx711"),
+    all(feature = "test-mode", feature = "sensor-nau7802"),
+    all(feature = "test-mode", feature = "sensor-ads1220"),
+))]
+compile_error!(
+    "test-mode replaces the sensor and cannot be combined with a sensor-* feature. \
+     Build it with --no-default-features, e.g. \
+     --features board-xiao-esp32c3,test-mode"
+);
 
 /// Number of samples packed into each BLE weight-measurement packet.
 ///
-/// Faster sample rates pack more samples per packet so the BLE radio wakes less
-/// often (fewer notifications = less power). Each packet still fits inside a
-/// single ATT notification, so no L2CAP fragmentation is needed.
-#[cfg(feature = "ads-rate-1000")]
-pub const SAMPLES_PER_PACKET: usize = 22;
-#[cfg(all(feature = "nau-rate-320", not(feature = "ads-rate-1000")))]
-pub const SAMPLES_PER_PACKET: usize = 20;
-#[cfg(not(any(feature = "nau-rate-320", feature = "ads-rate-1000")))]
-pub const SAMPLES_PER_PACKET: usize = 5;
+/// Re-exported from [`crate::rates`], where it is derived from the **report**
+/// rate rather than the ADC rate.
+pub use crate::rates::SAMPLES_PER_PACKET;
 
 /// The selected load-cell driver (HX711 by default).
-#[cfg(feature = "sensor-hx711")]
+#[cfg(all(feature = "sensor-hx711", not(feature = "test-mode")))]
 pub type Sensor<'d> = crate::hx711::Hx711<'d>;
 
 #[cfg(feature = "sensor-nau7802")]
@@ -60,7 +72,7 @@ mod nau {
     >;
 }
 
-#[cfg(feature = "sensor-nau7802")]
+#[cfg(all(feature = "sensor-nau7802", not(feature = "test-mode")))]
 pub use nau::{CONFIG as NAU_CONFIG, Sensor};
 
 #[cfg(feature = "sensor-ads1220")]
@@ -95,5 +107,34 @@ mod ads {
         Ads1220<SpiDev<'d>, Input<'d>, embassy_time::Delay, esp_storage::FlashStorage<'d>>;
 }
 
-#[cfg(feature = "sensor-ads1220")]
+#[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
 pub use ads::{CONFIG as ADS_CONFIG, Sensor};
+
+/// The synthetic load cell used by test mode.
+#[cfg(feature = "test-mode")]
+mod mock {
+    use crimpdeq_core::sensor::{mock::MockLoadCell, waveform::WaveformConfig};
+
+    /// The waveform the device starts up generating.
+    ///
+    /// A slow sine is the most useful default: it is obviously synthetic, it
+    /// exercises the whole dynamic range, and it makes the status LED visibly
+    /// pulse so the board's state is readable with no app attached. Change it
+    /// live with the `0x7F` control-point opcode — see
+    /// [`crimpdeq_core::progressor::TestCommand`].
+    pub const STARTUP_WAVEFORM: WaveformConfig = WaveformConfig {
+        waveform: crimpdeq_core::sensor::waveform::Waveform::Sine,
+        amplitude_kg: 20.0,
+        offset_kg: 25.0,
+        frequency_hz: 1.0,
+        chirp_end_hz: 20.0,
+        period_s: 10.0,
+        noise_kg: 0.05,
+        table: crimpdeq_core::sensor::waveform::DEFAULT_TABLE,
+    };
+
+    pub type Sensor<'d> = MockLoadCell<esp_storage::FlashStorage<'d>>;
+}
+
+#[cfg(feature = "test-mode")]
+pub use mock::{STARTUP_WAVEFORM, Sensor};

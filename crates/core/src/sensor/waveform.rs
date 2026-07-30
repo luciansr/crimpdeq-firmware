@@ -5,7 +5,7 @@
 //! bit-identical signals, and the BLE test client can predict what it should
 //! receive.
 
-use libm::{cosf, sinf};
+use libm::{cosf, expf, sinf};
 
 /// Kilograms produced when a waveform is disabled or exhausted.
 const IDLE_KG: f32 = 0.0;
@@ -55,6 +55,9 @@ pub enum Waveform {
     Hangboard = 5,
     /// Replay of the embedded `(t, kg)` [`Table`].
     Table = 6,
+    /// Critical-force protocol: repeated 7 s pulls separated by 3 s of rest,
+    /// with peak force decaying across reps toward an asymptote.
+    CriticalForce = 7,
 }
 
 impl Waveform {
@@ -68,6 +71,7 @@ impl Waveform {
             4 => Some(Waveform::Chirp),
             5 => Some(Waveform::Hangboard),
             6 => Some(Waveform::Table),
+            7 => Some(Waveform::CriticalForce),
             _ => None,
         }
     }
@@ -174,6 +178,23 @@ impl WaveformConfig {
             Waveform::Chirp => self.offset_kg + self.amplitude_kg * chirp_value(self, t),
             Waveform::Hangboard => hangboard_value(self, t),
             Waveform::Table => table_value(self.table, t),
+            Waveform::CriticalForce => critical_force_value(self, t),
+        }
+    }
+
+    /// A critical-force test: 7 s pulls separated by 3 s of rest.
+    ///
+    /// `peak_kg` is the force of the first rep; later reps decay toward
+    /// [`CRITICAL_FORCE_FRACTION`] of it. `noise_kg` adds measurement noise on
+    /// top of the built-in tremor.
+    pub fn critical_force(peak_kg: f32, noise_kg: f32) -> Self {
+        Self {
+            waveform: Waveform::CriticalForce,
+            offset_kg: 0.0,
+            amplitude_kg: peak_kg,
+            period_s: CRITICAL_FORCE_CYCLE_S,
+            noise_kg,
+            ..Self::default()
         }
     }
 }
@@ -213,8 +234,6 @@ fn hangboard_value(config: &WaveformConfig, t: f32) -> f32 {
     const PLATEAU: f32 = 0.58;
     /// Fraction of the cycle spent releasing.
     const RELEASE: f32 = 0.10;
-    /// Physiological tremor sits around 8-10 Hz.
-    const TREMOR_HZ: f32 = 9.0;
     /// Tremor depth, as a fraction of the plateau load.
     const TREMOR_DEPTH: f32 = 0.04;
     /// How much the hold sags by the end of the plateau.
@@ -243,6 +262,74 @@ fn hangboard_value(config: &WaveformConfig, t: f32) -> f32 {
     } else {
         IDLE_KG
     }
+}
+
+/// Length of one critical-force work/rest cycle: 7 s pulling, 3 s resting.
+pub const CRITICAL_FORCE_CYCLE_S: f32 = 10.0;
+/// Fraction of the cycle spent pulling (7 s of 10 s).
+const CRITICAL_FORCE_PULL_FRACTION: f32 = 0.7;
+/// Reps in one protocol before it restarts. 24 reps is 4 minutes, the usual
+/// length of the test.
+pub const CRITICAL_FORCE_REPS: u32 = 24;
+/// The plateau the protocol converges on, as a fraction of the first rep's peak.
+/// Real subjects settle somewhere around 45-70% of maximum; 60% is mid-range.
+pub const CRITICAL_FORCE_FRACTION: f32 = 0.6;
+/// Rep count over which force decays by 1/e toward the plateau.
+const CRITICAL_FORCE_DECAY_REPS: f32 = 6.0;
+/// Fraction of the pull spent ramping on (and again ramping off). At a 7 s pull
+/// this is ~0.4 s, giving a peak rate of force development near 170 kg/s for a
+/// 45 kg pull — in the range a real maximal effort produces.
+const CRITICAL_FORCE_EDGE: f32 = 0.06;
+/// Physiological tremor frequency during a hold.
+const TREMOR_HZ: f32 = 9.0;
+
+/// Critical-force protocol: repeated pulls with force decaying across reps.
+///
+/// Each rep is a fast raised-cosine rise onto the edge, a hold carrying tremor,
+/// a fast release, then rest. Peak force falls exponentially from the first
+/// rep's `offset_kg + amplitude_kg` toward [`CRITICAL_FORCE_FRACTION`] of it,
+/// which is the decay the test exists to measure. After
+/// [`CRITICAL_FORCE_REPS`] the protocol restarts from full strength.
+fn critical_force_value(config: &WaveformConfig, t: f32) -> f32 {
+    if config.period_s <= 0.0 || !t.is_finite() {
+        return IDLE_KG;
+    }
+
+    let cycles = t / config.period_s;
+    if !cycles.is_finite() || cycles < 0.0 {
+        return IDLE_KG;
+    }
+    let rep = (cycles as u32) % CRITICAL_FORCE_REPS;
+    let phase = fract(cycles);
+
+    if phase >= CRITICAL_FORCE_PULL_FRACTION {
+        return IDLE_KG;
+    }
+
+    // Peak for this rep: exponential decay from the first rep's force toward
+    // the critical-force asymptote.
+    let first_peak = config.offset_kg + config.amplitude_kg;
+    let plateau = first_peak * CRITICAL_FORCE_FRACTION;
+    let peak = plateau + (first_peak - plateau) * expf(-(rep as f32) / CRITICAL_FORCE_DECAY_REPS);
+
+    // Position within the pull, in 0..1.
+    let pull = phase / CRITICAL_FORCE_PULL_FRACTION;
+    let envelope = if pull < CRITICAL_FORCE_EDGE {
+        // Rising onto the edge.
+        0.5 * (1.0 - cosf(core::f32::consts::PI * (pull / CRITICAL_FORCE_EDGE)))
+    } else if pull > 1.0 - CRITICAL_FORCE_EDGE {
+        // Letting go.
+        let x = (pull - (1.0 - CRITICAL_FORCE_EDGE)) / CRITICAL_FORCE_EDGE;
+        0.5 * (1.0 + cosf(core::f32::consts::PI * x))
+    } else {
+        // Holding: a slight within-rep sag plus tremor.
+        let held = (pull - CRITICAL_FORCE_EDGE) / (1.0 - 2.0 * CRITICAL_FORCE_EDGE);
+        let sag = 1.0 - 0.05 * held;
+        let tremor = 1.0 + 0.03 * sinf(core::f32::consts::TAU * TREMOR_HZ * t);
+        sag * tremor
+    };
+
+    peak * envelope
 }
 
 /// Linear interpolation through a `(ms, kg)` table, looping at the end.
@@ -600,10 +687,143 @@ mod tests {
             Waveform::Chirp,
             Waveform::Hangboard,
             Waveform::Table,
+            Waveform::CriticalForce,
         ] {
             assert_eq!(Waveform::from_u8(waveform as u8), Some(waveform));
         }
-        assert_eq!(Waveform::from_u8(7), None);
+        assert_eq!(Waveform::from_u8(8), None);
         assert_eq!(Waveform::from_u8(255), None);
+    }
+
+    #[test]
+    fn critical_force_pulls_for_seven_seconds_and_rests_for_three() {
+        let config = WaveformConfig::critical_force(45.0, 0.0);
+        assert_eq!(config.period_s, 10.0);
+
+        // Sample the first cycle at 1 ms resolution and find where load stops.
+        let mut last_loaded_ms = 0u32;
+        let mut first_loaded_ms = None;
+        for ms in 0..10_000u32 {
+            let value = config.value_at(ms as f32 / 1000.0);
+            if value > 0.5 {
+                first_loaded_ms.get_or_insert(ms);
+                last_loaded_ms = ms;
+            }
+        }
+        // Pull starts essentially at t=0 and ends by 7 s.
+        assert!(first_loaded_ms.unwrap() < 100, "pull should start promptly");
+        assert!(
+            (6_800..=7_000).contains(&last_loaded_ms),
+            "pull ended at {last_loaded_ms} ms, expected ~7000"
+        );
+        // Rest is genuinely unloaded.
+        for ms in 7_100..10_000 {
+            assert_eq!(config.value_at(ms as f32 / 1000.0), 0.0, "at {ms} ms");
+        }
+    }
+
+    #[test]
+    fn critical_force_reaches_the_requested_peak_on_the_first_rep() {
+        let config = WaveformConfig::critical_force(45.0, 0.0);
+        let mut peak = 0.0f32;
+        for ms in 0..7_000u32 {
+            peak = peak.max(config.value_at(ms as f32 / 1000.0));
+        }
+        assert!((peak - 45.0).abs() < 1.5, "first rep peaked at {peak} kg");
+    }
+
+    #[test]
+    fn critical_force_decays_across_reps_toward_a_plateau() {
+        let config = WaveformConfig::critical_force(45.0, 0.0);
+        let rep_peak = |rep: u32| {
+            let start = rep as f32 * 10.0;
+            let mut peak = 0.0f32;
+            for ms in 0..7_000u32 {
+                peak = peak.max(config.value_at(start + ms as f32 / 1000.0));
+            }
+            peak
+        };
+
+        let peaks: Vec<f32> = (0..CRITICAL_FORCE_REPS).map(rep_peak).collect();
+
+        // Monotonically falling — the signature of the test.
+        for pair in peaks.windows(2) {
+            assert!(pair[1] < pair[0], "rep force rose: {pair:?}");
+        }
+        // Converging on ~60% of the first rep rather than decaying to nothing.
+        let plateau = 45.0 * CRITICAL_FORCE_FRACTION;
+        let last = peaks[peaks.len() - 1];
+        assert!(
+            (last - plateau).abs() < 1.5,
+            "settled at {last} kg, expected ~{plateau}"
+        );
+        // Still a substantial drop from the first rep.
+        assert!(peaks[0] - last > 10.0, "not enough fatigue: {peaks:?}");
+    }
+
+    #[test]
+    fn critical_force_restarts_after_the_protocol_length() {
+        let config = WaveformConfig::critical_force(45.0, 0.0);
+        let peak_at = |rep: u32| {
+            let start = rep as f32 * 10.0;
+            let mut peak = 0.0f32;
+            for ms in 0..7_000u32 {
+                peak = peak.max(config.value_at(start + ms as f32 / 1000.0));
+            }
+            peak
+        };
+        // Rep 24 is rep 0 of the next run through the protocol.
+        assert!((peak_at(0) - peak_at(CRITICAL_FORCE_REPS)).abs() < 0.01);
+    }
+
+    #[test]
+    fn critical_force_rises_fast_enough_for_a_realistic_rfd() {
+        // Peak rate of force development, in kg/s, over the pull-on edge.
+        let config = WaveformConfig::critical_force(45.0, 0.0);
+        let step = 0.001f32;
+        let mut peak_rate = 0.0f32;
+        for i in 0..1_000 {
+            let t = i as f32 * step;
+            let rate = (config.value_at(t + step) - config.value_at(t)) / step;
+            peak_rate = peak_rate.max(rate);
+        }
+        // A maximal pull develops force at 100-300 kg/s; anything much slower
+        // would not exercise an app's RFD analysis.
+        assert!(
+            (100.0..300.0).contains(&peak_rate),
+            "peak RFD was {peak_rate:.0} kg/s"
+        );
+    }
+
+    #[test]
+    fn critical_force_carries_tremor_and_accepts_noise() {
+        // Tremor is intrinsic to the hold, before any noise is added.
+        let quiet = WaveformConfig::critical_force(45.0, 0.0);
+        let mut minimum = f32::MAX;
+        let mut maximum = f32::MIN;
+        for i in 0..300 {
+            let value = quiet.value_at(3.0 + i as f32 / 1000.0);
+            minimum = minimum.min(value);
+            maximum = maximum.max(value);
+        }
+        assert!(maximum - minimum > 0.5, "no tremor: {minimum}..{maximum}");
+
+        // Added measurement noise widens the spread further.
+        let noisy = WaveformConfig::critical_force(45.0, 1.0);
+        let mut generator = WaveformGenerator::new(noisy, 80);
+        let mut noisy_min = f32::MAX;
+        let mut noisy_max = f32::MIN;
+        for index in 0..560 {
+            let value = generator.next_kg();
+            // Sample only the hold, away from the rise and release edges.
+            if (80..480).contains(&index) {
+                noisy_min = noisy_min.min(value);
+                noisy_max = noisy_max.max(value);
+            }
+        }
+        assert!(
+            noisy_max - noisy_min > maximum - minimum,
+            "noise did not widen the spread"
+        );
     }
 }

@@ -120,3 +120,37 @@ macro_rules! ads_drdy {
 }
 #[cfg(feature = "sensor-ads1220")]
 pub(crate) use {ads_drdy, spi_cs, spi_miso, spi_mosi, spi_sck};
+
+// Addressable status-LED data pin. GPIO21 (the XIAO's D6) by default.
+//
+// Free in every sensor combination: the HX711 uses GPIO4/5, I2C uses GPIO6/7,
+// SPI uses GPIO8/9/10 plus CS on GPIO4 and DRDY on GPIO5, and the battery
+// divider sits on GPIO1 (DevKit) or GPIO3 (XIAO). GPIO20/21 are UART0, which
+// this firmware never claims — logging goes over RTT through the C3's built-in
+// USB Serial/JTAG, not UART0.
+//
+// `status-led-gpio2` moves the pin to GPIO2 (the XIAO's D0) instead. GPIO2 works
+// electrically, but it is an ESP32-C3 **strapping pin**: it is sampled at reset
+// and must read high for both SPI boot and download boot, and unlike GPIO9 it
+// has no internal pull-up. A WS2812 data input is high-impedance, so the pin
+// floats at reset unless an external ~10k pull-up to 3V3 is fitted. Once the RMT
+// peripheral owns the pin it drives push-pull and overrides that pull-up
+// easily, so the >50 us low reset pulse the LED needs to latch still works. See
+// `docs/hardware/status-led.md`.
+#[cfg(all(feature = "status-led", feature = "status-led-gpio2"))]
+macro_rules! status_led_pin {
+    ($p:expr) => {
+        $p.GPIO2
+    };
+}
+#[cfg(all(feature = "status-led", not(feature = "status-led-gpio2")))]
+macro_rules! status_led_pin {
+    ($p:expr) => {
+        $p.GPIO21
+    };
+}
+#[cfg(feature = "status-led")]
+pub(crate) use status_led_pin;
+
+#[cfg(all(feature = "status-led-gpio2", not(feature = "status-led")))]
+compile_error!("status-led-gpio2 only selects a pin; enable the status-led feature too");

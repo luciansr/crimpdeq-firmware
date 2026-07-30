@@ -238,15 +238,15 @@ mod tests {
     #[test]
     fn a_sine_survives_the_full_acquisition_resample_report_chain() {
         // This is the end-to-end check the test mode exists for: generate a
-        // 3 Hz sine at 2000 Hz, run it through the real decimator down to
-        // 80 Hz, and confirm the tone comes out at the right amplitude.
+        // 3 Hz sine at 1000 Hz, run it through the real decimator down to
+        // 250 Hz, and confirm the tone comes out at the right amplitude.
         let frequency = 3.0f32;
         let amplitude = 15.0f32;
-        let mut device = mock(WaveformConfig::sine(frequency, amplitude), 2000);
-        let mut decimator = Decimator::new(2000, 80);
+        let mut device = mock(WaveformConfig::sine(frequency, amplitude), 1000);
+        let mut decimator = Decimator::new(1000, 250);
 
         let mut reported = Vec::new();
-        for _ in 0..2000 {
+        for _ in 0..1000 {
             let raw = pollster::block_on(device.read_raw()).unwrap();
             if let Some(output) = decimator.push(raw) {
                 reported.push((
@@ -255,7 +255,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(reported.len(), 80);
+        assert_eq!(reported.len(), 250);
 
         let mut real = 0.0f64;
         let mut imaginary = 0.0f64;

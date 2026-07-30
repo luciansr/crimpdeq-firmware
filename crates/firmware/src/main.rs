@@ -4,7 +4,7 @@
 use core::cell::RefCell;
 
 use bt_hci::controller::ExternalController;
-use crimpdeq_core::sensor::LoadCell;
+use crimpdeq_core::{progressor::Response, resample::Decimator, sensor::LoadCell};
 use critical_section::Mutex;
 use defmt::{debug, error, info, warn};
 use embassy_executor::Spawner;
@@ -36,10 +36,16 @@ use crate::{
         DeviceState,
         MAX_CALIBRATION_POINTS,
         MeasurementTaskStatus,
-        ResponseCode,
         SleepReason,
         SleepState,
         WeightMeasurementBatch,
+    },
+    rates::{
+        ADC_RATE_HZ,
+        DECIMATION_RATIO,
+        PACKETS_PER_SECOND,
+        REPORT_RATE_HZ,
+        SAMPLES_PER_PACKET,
     },
 };
 
@@ -48,7 +54,10 @@ pub mod board;
 #[cfg(feature = "sensor-hx711")]
 pub mod hx711;
 pub mod progressor;
+pub mod rates;
 pub mod sensor;
+#[cfg(feature = "status-led")]
+pub mod status_led;
 
 // Helper macro for static allocation
 macro_rules! mk_static {
@@ -63,13 +72,16 @@ macro_rules! mk_static {
 /// Static tracking the state of the device
 static DEVICE_STATE: Mutex<RefCell<DeviceState>> = Mutex::new(RefCell::new(DeviceState {
     measurement_status: MeasurementTaskStatus::Disabled,
-    start_time: 0,
+    measurement_epoch: 0,
     calibration_points: [(0.0, 0.0); MAX_CALIBRATION_POINTS],
     calibration_point_count: 0,
     battery_voltage: 4300,
     last_activity_time_ms: 0,
     ble_connected: false,
     sleep_state: SleepState::Awake,
+    latest_load_kg: 0.0,
+    #[cfg(feature = "test-mode")]
+    pending_test_command: None,
 }));
 
 // ESP-IDF App Descriptor
@@ -183,6 +195,36 @@ async fn main(spawner: Spawner) -> ! {
         .await
         .expect("ADS1220 initialization failed")
     };
+    #[cfg(feature = "test-mode")]
+    let load_cell = sensor::Sensor::new(
+        sensor::STARTUP_WAVEFORM,
+        ADC_RATE_HZ,
+        flash,
+        FlashStorage::SECTOR_SIZE,
+    );
+
+    // Announce the pipeline once, loudly. The test-mode banner is logged at
+    // error level on purpose: it is the highest-visibility level defmt has, so
+    // it survives a `DEFMT_LOG` set to anything at all, and a mocked build can
+    // never be mistaken for a real one in a log capture.
+    #[cfg(feature = "test-mode")]
+    {
+        error!("================================================");
+        error!("  TEST MODE - the load cell is SIMULATED.");
+        error!("  Readings are synthetic. Do NOT trust them.");
+        error!("================================================");
+    }
+    info!(
+        "Pipeline: ADC {} Hz -> report {} Hz (ratio {}), {} samples/packet, {} packets/s",
+        ADC_RATE_HZ, REPORT_RATE_HZ, DECIMATION_RATIO, SAMPLES_PER_PACKET, PACKETS_PER_SECOND
+    );
+    if !crate::rates::REPORT_PERIOD_IS_WHOLE_US {
+        warn!(
+            "Report rate {} Hz is not a whole number of microseconds per sample; \
+             timestamps stay drift-free but are not evenly spaced to the microsecond",
+            REPORT_RATE_HZ
+        );
+    }
 
     // Initialize RTC
     let rtc = Rtc::new(peripherals.LPWR);
@@ -238,6 +280,21 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(measurement_task(channel, load_cell).unwrap());
     spawner.spawn(battery_voltage_task(battery_adc, battery_pin).unwrap());
     spawner.spawn(deep_sleep_task(rtc).unwrap());
+
+    // The status LED is optional; a failure to claim RMT must not stop the
+    // firmware doing its actual job.
+    #[cfg(feature = "status-led")]
+    {
+        let led = status_led::StatusLed::new(
+            peripherals.RMT,
+            board::status_led_pin!(peripherals),
+            cfg!(feature = "test-mode"),
+        );
+        match led {
+            Some(led) => spawner.spawn(status_led_task(led).unwrap()),
+            None => warn!("Status LED unavailable; continuing without it"),
+        }
+    }
 
     let _ = join(ble_task(runner), async {
         loop {
@@ -298,6 +355,62 @@ async fn ble_task<C: Controller, P: PacketPool>(mut runner: Runner<'_, C, P>) {
         if let Err(e) = runner.run().await {
             panic!("BLE error: {:?}", e);
         }
+    }
+}
+
+/// Drive the addressable status LED from the shared device state.
+///
+/// Reads state rather than being pushed to, so no other task has to know the
+/// LED exists — and a build without `status-led` compiles it away entirely.
+#[cfg(feature = "status-led")]
+#[embassy_executor::task]
+async fn status_led_task(mut led: status_led::StatusLed<'static>) {
+    use crimpdeq_core::status::DeviceStatus;
+
+    /// Below this the battery is reported as low, in millivolts.
+    const LOW_BATTERY_MV: u32 = 3500;
+
+    let period = Duration::from_hz(status_led::REFRESH_HZ as u64);
+    let mut was_sleeping = false;
+
+    loop {
+        let (sleep_state, measurement_status, connected, battery_mv, load_kg) =
+            critical_section::with(|cs| {
+                let state = DEVICE_STATE.borrow_ref(cs);
+                (
+                    state.sleep_state,
+                    state.measurement_status,
+                    state.is_ble_connected(),
+                    state.battery_voltage,
+                    state.latest_load_kg,
+                )
+            });
+
+        // Blank the LED before deep sleep and leave it blanked. Power discipline:
+        // the LED's own controller still draws its quiescent current while VCC is
+        // connected, but nothing is emitted.
+        if sleep_state != SleepState::Awake {
+            if !was_sleeping {
+                led.off().await;
+                was_sleeping = true;
+            }
+            Timer::after(period).await;
+            continue;
+        }
+        was_sleeping = false;
+
+        let status = if battery_mv < LOW_BATTERY_MV {
+            DeviceStatus::LowBattery
+        } else if measurement_status == MeasurementTaskStatus::Enabled {
+            DeviceStatus::Measuring { load_kg }
+        } else if connected {
+            DeviceStatus::Connected
+        } else {
+            DeviceStatus::Advertising
+        };
+
+        led.update(status).await;
+        Timer::after(period).await;
     }
 }
 
@@ -394,16 +507,40 @@ async fn measurement_task(
     let mut measurement_buffer = WeightMeasurementBatch::new();
     let mut sensor_powered_down = false;
 
+    // The one place acquisition is turned into reporting. Every sensor — real or
+    // mocked — feeds this same decimator; nothing else in the firmware knows the
+    // two rates can differ.
+    let mut decimator = Decimator::new(ADC_RATE_HZ, REPORT_RATE_HZ);
+    let mut last_epoch = 0u32;
+
     loop {
         // Get current device state
-        let (sleep_state, status, start_time) = critical_section::with(|cs| {
+        let (sleep_state, status, epoch) = critical_section::with(|cs| {
             let state = DEVICE_STATE.borrow_ref(cs);
             (
                 state.sleep_state,
                 state.measurement_status,
-                state.start_time,
+                state.measurement_epoch,
             )
         });
+
+        // A new measurement run restarts the resampler, so reported timestamps
+        // always begin at the centre of the first output window.
+        if epoch != last_epoch {
+            decimator.reset();
+            measurement_buffer.clear();
+            last_epoch = epoch;
+        }
+
+        #[cfg(feature = "test-mode")]
+        {
+            let pending = critical_section::with(|cs| {
+                DEVICE_STATE.borrow_ref_mut(cs).pending_test_command.take()
+            });
+            if let Some(command) = pending {
+                apply_test_command(command, &mut load_cell, channel).await;
+            }
+        }
 
         if sensor_powered_down && sleep_state == SleepState::Awake {
             info!("Waking sensor after sleep request was cancelled");
@@ -439,11 +576,9 @@ async fn measurement_task(
         match status {
             MeasurementTaskStatus::Disabled => {
                 if !measurement_buffer.is_empty() {
-                    crate::progressor::DataPoint::weight_measurement(core::mem::take(
-                        &mut measurement_buffer,
-                    ))
-                    .send(channel)
-                    .await;
+                    let packet = DataPoint::weight_measurement(&measurement_buffer);
+                    measurement_buffer.clear();
+                    packet.send(channel).await;
                 }
             }
             MeasurementTaskStatus::Tare => {
@@ -458,8 +593,11 @@ async fn measurement_task(
                 });
             }
             MeasurementTaskStatus::Enabled => {
-                let weight = match load_cell.read_calibrated().await {
-                    Ok(weight) => weight,
+                // Acquire one raw conversion. This call also paces the loop:
+                // every driver waits for the ADC's data-ready signal, so the
+                // loop runs at the acquisition rate without a timer.
+                let raw = match load_cell.read_raw().await {
+                    Ok(raw) => raw,
                     Err(e) => {
                         error!(
                             "Failed to read weight measurement: {:?}",
@@ -468,15 +606,23 @@ async fn measurement_task(
                         continue;
                     }
                 };
-                let now = (esp_hal::time::Instant::now().duration_since_epoch()).as_micros() as u32;
-                let timestamp = now.wrapping_sub(start_time);
-                measurement_buffer.push((weight, timestamp));
+
+                // Average in integers; convert to kilograms only when a bin
+                // completes, so the float work happens at the report rate.
+                let Some(output) = decimator.push(raw) else {
+                    continue;
+                };
+                let weight = load_cell.to_kg(output.raw);
+
+                critical_section::with(|cs| {
+                    DEVICE_STATE.borrow_ref_mut(cs).latest_load_kg = weight;
+                });
+
+                measurement_buffer.push((weight, output.timestamp_us));
                 if measurement_buffer.is_full() {
-                    crate::progressor::DataPoint::weight_measurement(core::mem::take(
-                        &mut measurement_buffer,
-                    ))
-                    .send(channel)
-                    .await;
+                    let packet = DataPoint::weight_measurement(&measurement_buffer);
+                    measurement_buffer.clear();
+                    packet.send(channel).await;
                 }
             }
             MeasurementTaskStatus::Calibration(weight) => {
@@ -565,7 +711,7 @@ async fn measurement_task(
             MeasurementTaskStatus::GetCalibration => {
                 match load_cell.get_calibration_factor() {
                     Ok(factor) => {
-                        DataPoint::from(ResponseCode::CalibrationFactor(factor))
+                        DataPoint::from_response(Response::CalibrationFactor(factor))
                             .send(channel)
                             .await;
                     }
@@ -603,13 +749,45 @@ async fn measurement_task(
     }
 }
 
+/// Apply a queued test-mode command to the synthetic load cell.
+///
+/// Lives here rather than in the control-point handler because the sensor is
+/// owned by the measurement task; the handler only queues the command.
+#[cfg(feature = "test-mode")]
+async fn apply_test_command(
+    command: crimpdeq_core::progressor::TestCommand,
+    load_cell: &mut sensor::Sensor<'static>,
+    channel: &'static DataPointChannel,
+) {
+    use crimpdeq_core::progressor::{TestCommand, TestModeReport};
+
+    if command == TestCommand::QueryConfig {
+        let report = TestModeReport::new(
+            load_cell.config(),
+            ADC_RATE_HZ,
+            REPORT_RATE_HZ,
+            SAMPLES_PER_PACKET as u8,
+        );
+        DataPoint::from_response(Response::TestModeConfig(report))
+            .send(channel)
+            .await;
+        return;
+    }
+
+    let mut config = *load_cell.config();
+    if command.apply(&mut config) {
+        load_cell.set_config(config);
+        info!("Test-mode waveform updated");
+    }
+}
+
 async fn notify_calibration_points(
     channel: &'static DataPointChannel,
     calibration_points: &[CalibrationPoint],
 ) {
     for (raw_value, weight) in calibration_points {
         debug!("Notifying calibration point: {:?}", (raw_value, weight));
-        DataPoint::from(ResponseCode::CalibrationPoint(*raw_value, *weight))
+        DataPoint::from_response(Response::CalibrationPoint(*raw_value, *weight))
             .send(channel)
             .await;
     }
@@ -617,7 +795,7 @@ async fn notify_calibration_points(
 
 async fn notify_calibration_factor(channel: &'static DataPointChannel, calibration_factor: f32) {
     debug!("Notifying calibration factor: {:?}", calibration_factor);
-    DataPoint::from(ResponseCode::CalibrationFactor(calibration_factor))
+    DataPoint::from_response(Response::CalibrationFactor(calibration_factor))
         .send(channel)
         .await;
 }
@@ -644,18 +822,21 @@ async fn gatt_events_task<P: PacketPool>(
                 {
                     let cmd_data = write_event.data();
                     match cmd_data.first().copied() {
-                        Some(op_code_byte) => match ControlOpCode::try_from(op_code_byte) {
-                            Ok(op_code) => {
-                                info!("Control Point Received: {:?}", op_code);
+                        Some(op_code_byte) => match ControlOpCode::from_byte(op_code_byte) {
+                            Some(op_code) => {
+                                info!(
+                                    "Control Point Received: {:?}",
+                                    defmt::Debug2Format(&op_code)
+                                );
                                 critical_section::with(|cs| {
                                     let mut device_state = DEVICE_STATE.borrow_ref_mut(cs);
                                     if op_code.counts_as_activity() {
                                         device_state.record_activity();
                                     }
-                                    op_code.process(cmd_data, &mut device_state)
+                                    progressor::process(op_code, cmd_data, &mut device_state)
                                 })
                             }
-                            Err(()) => {
+                            None => {
                                 critical_section::with(|cs| {
                                     DEVICE_STATE.borrow_ref_mut(cs).record_activity();
                                 });
