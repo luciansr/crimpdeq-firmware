@@ -312,6 +312,8 @@ in [`docs/hardware/`](docs/hardware/README.md), plus
   decode a notification byte by byte.
 - [`docs/testing/phone-apps.md`](docs/testing/phone-apps.md) — Tindeq and Frez Dyno
   checklists, and what breaks as the report rate rises above 80 Hz.
+- [`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) — where the
+  implementation conforms to the published Progressor API and where it deviates.
 - [`tools/ble_test_client/`](tools/ble_test_client/README.md) — host client that
   measures the observed report rate, timestamp jitter, dropped packets and whether
   a generated tone survives the resampler.
