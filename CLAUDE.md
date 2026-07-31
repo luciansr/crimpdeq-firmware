@@ -357,17 +357,30 @@ power figures and the 3V3 supply caveat are in
 | State | Colour |
 | ----- | ------ |
 | Booting | white, fast blink |
-| **Test mode** | **magenta** |
 | Advertising | blue, slow breathing |
 | Connected, idle | green, steady |
 | Measuring | green → yellow → red; hue **and** brightness track the load |
 | Low battery | amber, double blink |
 | Fault | red, double blink |
+| Deep sleep | off |
+
+**Test mode is an overlay, not a state.** One magenta frame in every eight; the
+other seven show the state above. So a mocked board reads as *green pulsing* when
+connected and *magenta-pulsing blue* when advertising, and a production build shows
+the table unmodified.
+
+It used to force every non-measuring state to solid magenta. That made the mock
+unmistakable but erased the difference between **advertising** and **connected** —
+the two states you most need to tell apart when a link is flapping — so a
+connection dropping repeatedly looked identical to a device sitting idle. The LED
+is a diagnostic instrument, and an instrument that hides the variable under test is
+worse than no instrument. See [`ISSUES.md`](ISSUES.md) §2 for what it found once
+fixed.
 
 The colour model lives in `crimpdeq_core::status` and is host-tested — including a
 test that no operational state can ever collide with the test-mode magenta.
 Brightness is capped at 24/255 by default (~2–3 mA); the LED is blanked before deep
-sleep.
+sleep, which is why "off" and "stranded in deep sleep" look the same.
 
 ## Hardware / wiring
 
@@ -377,6 +390,10 @@ in [`docs/hardware/`](docs/hardware/README.md), plus
 
 ## Testing and flashing
 
+- [`ISSUES.md`](ISSUES.md) — **known defects**, one section each so any can be
+  raised upstream on its own. Read this before diagnosing odd behaviour: four of
+  today's symptoms are already written up with the capture that proves them, and
+  one disproved hypothesis is kept so it is not re-investigated.
 - [`docs/flashing-xiao.md`](docs/flashing-xiao.md) — `espflash` vs `probe-rs` on a
   bare XIAO over USB-C, and how to turn `defmt` logging on.
 - [`docs/testing/nrf-connect.md`](docs/testing/nrf-connect.md) — driving the device
