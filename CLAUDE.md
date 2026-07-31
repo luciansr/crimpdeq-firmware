@@ -417,6 +417,85 @@ board by a `board-*` feature; the default build stays DevKit + HX711 (upstream b
 The bit-banged HX711 stays a firmware-native driver (its microsecond timing, critical
 sections and readiness timeout are device-specific); only its calibration lives in core.
 
+## Current state, open defects and open questions
+
+Branch `feat/test-mode-resampler`, 21 commits off `main`, **nothing pushed and no
+PR** — opening PRs is the maintainer's job, not an agent's. Host tests: 132 in
+`crates/core`, 21 in `crates/hil`. Hardware suite: **24 pass, 1 deliberate fail**
+(see the open defect below).
+
+### Open defects
+
+**A run's timestamps do not start at zero.** `a_run_starts_its_clock_from_zero` in
+`crates/hil` fails on purpose — it is a red test for red behaviour, not a flake.
+A controlled run (stop, wait 300 ms, start, keep the first packet) reports a first
+timestamp of **6 756 250 µs** where the API contract says 6250 µs, the centre of
+the first averaging window at 80 Hz. That is output index 540, so the resampler's
+counter is free-running across runs instead of restarting, and an app plots each
+run at an arbitrary offset along its time axis.
+
+It survived 24 green tests because **every other timing assertion measures
+*spacing*, and spacing is blind to the origin**: a run beginning at 250 s is
+perfectly spaced, monotonic and jitter-free. When adding timing coverage, ask what
+an assertion cannot see.
+
+Not yet bisected. `0x65` does reach `DeviceState::start_measurement`, which does
+bump `measurement_epoch`, and the measurement loop does call `Decimator::reset()`
+when it observes a change — so one of those three is not doing what it reads as
+doing. Start by logging `epoch`/`last_epoch` and the first `Output.index` after a
+start. Full write-up in [`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) §8.
+
+### Decisions waiting on the maintainer
+
+Both are behaviour changes with real tradeoffs, deliberately **not** made unasked:
+
+- **The 4-minute idle timeout runs even while a client is connected** (the log
+  shows `Device idle for … (connected: true)`). Connect from an app, spend four
+  minutes in its UI, and the device disappears mid-session. Making an active BLE
+  connection count as activity is a one-line change; it costs battery life on a
+  device left connected. See audit §2.
+- **Deep sleep arms no wake source** (`rtc.sleep_deep(&[])`), so only a power cycle
+  recovers, and it takes USB Serial/JTAG down with it — a board on the bench leaves
+  USB *and* the air. Defensible on the shipped product, which has a physical
+  switch. A timer wake source, or not sleeping while USB is attached, removes the
+  trap. See audit §2b. Predates this work (`52ca39e`).
+- **An idle-connection disconnect** would answer "how do I stop one app hogging the
+  device". BLE has no way for a second central to steal a link, and single-client
+  is the right model here (measurement state, tare and RFD are global), so the only
+  lever is the peripheral dropping a client that has sent nothing for N minutes.
+  The supervision timeout (4 s) already covers a *crashed* app; it cannot help
+  against a live-but-idle one, which is what a browser tab holding a Web Bluetooth
+  handle looks like.
+
+### Verified on hardware, and what could not be
+
+Confirmed on a XIAO ESP32-C3 in test mode, including through the real
+[app.crimpdeq.com](https://app.crimpdeq.com/) client over Web Bluetooth: reported
+battery 4100 mV, firmware version, 81.0 Hz observed, 5 samples/packet, live plotting.
+
+Still unverifiable here, and worth saying plainly rather than assuming:
+
+- **The low-battery warning path.** Needs a real pack discharging below 3.3 V; the
+  bench board reads a floating ~1400 mV.
+- **Whether the `0x02` peak-RFD payload matches a real Progressor.** The layout is
+  inferred — the published API names the response code but not its contents.
+- **Absolute force accuracy.** The load cell is mocked by design; the resample
+  chain and protocol are what these tests cover.
+- **The status LED**, on a board with none wired.
+
+### Working with the hardware
+
+- `probe-rs` on this Windows box is flaky: it has crashed silently and segfaulted
+  outright mid-flash. **A silent flash is not evidence of a firmware hang** — retry
+  before diagnosing. Build commands here retry past a recurring rustc
+  `STATUS_ACCESS_VIOLATION` ICE for the same reason.
+- A board that answers neither `probe-rs list` nor a BLE scan is almost certainly
+  deep-asleep, not broken. The reset button brings it back.
+- A board that is awake but not advertising has a **client still connected** —
+  often a browser tab. Navigate it away to release the Web Bluetooth handle.
+- Web Bluetooth's device chooser is native browser UI outside the page DOM, so an
+  agent driving a browser cannot complete pairing; a human has to pick the device.
+
 ## Conventions
 
 - Keep imports grouped Std/External/Crate (`rustfmt.toml`); `taplo` formats TOML.
