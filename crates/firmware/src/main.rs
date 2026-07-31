@@ -9,7 +9,6 @@ use critical_section::Mutex;
 use defmt::{debug, error, info, warn};
 use embassy_executor::Spawner;
 use embassy_futures::{join::join, select::select};
-use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Timer};
 use esp_hal::{
     Async,
@@ -32,7 +31,7 @@ use crate::{
         CalibrationPoint,
         ControlOpCode,
         DataPoint,
-        DataPointChannel,
+        DataPointChannels,
         DeviceState,
         MAX_CALIBRATION_POINTS,
         MeasurementTaskStatus,
@@ -42,6 +41,7 @@ use crate::{
     },
     rates::{
         ADC_RATE_HZ,
+        DATA_POINT_QUEUE_DEPTH,
         DECIMATION_RATIO,
         PACKETS_PER_SECOND,
         REPORT_RATE_HZ,
@@ -215,8 +215,14 @@ async fn main(spawner: Spawner) -> ! {
         error!("================================================");
     }
     info!(
-        "Pipeline: ADC {} Hz -> report {} Hz (ratio {}), {} samples/packet, {} packets/s",
-        ADC_RATE_HZ, REPORT_RATE_HZ, DECIMATION_RATIO, SAMPLES_PER_PACKET, PACKETS_PER_SECOND
+        "Pipeline: ADC {} Hz -> report {} Hz (ratio {}), {} samples/packet, {} packets/s, \
+         queue {} packets",
+        ADC_RATE_HZ,
+        REPORT_RATE_HZ,
+        DECIMATION_RATIO,
+        SAMPLES_PER_PACKET,
+        PACKETS_PER_SECOND,
+        DATA_POINT_QUEUE_DEPTH
     );
     if !crate::rates::REPORT_PERIOD_IS_WHOLE_US {
         warn!(
@@ -268,8 +274,8 @@ async fn main(spawner: Spawner) -> ! {
     }))
     .unwrap();
 
-    // Data point channel for communication between tasks
-    let channel = mk_static!(DataPointChannel, Channel::new());
+    // Data point channels for communication between tasks
+    let channels = mk_static!(DataPointChannels, DataPointChannels::new());
 
     // Start inactivity tracking from boot so the device can auto-sleep if left unused.
     critical_section::with(|cs| {
@@ -277,7 +283,7 @@ async fn main(spawner: Spawner) -> ! {
     });
 
     // Spawn tasks
-    spawner.spawn(measurement_task(channel, load_cell).unwrap());
+    spawner.spawn(measurement_task(channels, load_cell).unwrap());
     spawner.spawn(battery_voltage_task(battery_adc, battery_pin).unwrap());
     spawner.spawn(deep_sleep_task(rtc).unwrap());
 
@@ -317,18 +323,18 @@ async fn main(spawner: Spawner) -> ! {
                         );
                     }
 
-                    channel.clear();
+                    channels.clear();
                     critical_section::with(|cs| {
                         DEVICE_STATE.borrow_ref_mut(cs).on_ble_connected();
                     });
                     // run until any task ends (usually because the connection has been closed),
                     // then return to advertising state.
                     select(
-                        gatt_events_task(&server, &conn, channel),
-                        data_processing_task(&server, &conn, channel),
+                        gatt_events_task(&server, &conn, channels),
+                        data_processing_task(&server, &conn, channels),
                     )
                     .await;
-                    channel.clear();
+                    channels.clear();
                     critical_section::with(|cs| {
                         let mut state = DEVICE_STATE.borrow_ref_mut(cs);
                         state.stop_measurement();
@@ -498,7 +504,7 @@ async fn battery_voltage_task(
 
 #[embassy_executor::task]
 async fn measurement_task(
-    channel: &'static DataPointChannel,
+    channels: &'static DataPointChannels,
     mut load_cell: sensor::Sensor<'static>,
 ) {
     if let Err(e) = load_cell.tare().await {
@@ -548,7 +554,7 @@ async fn measurement_task(
                 DEVICE_STATE.borrow_ref_mut(cs).pending_test_command.take()
             });
             if let Some(command) = pending {
-                apply_test_command(command, &mut load_cell, channel).await;
+                apply_test_command(command, &mut load_cell, channels).await;
             }
         }
 
@@ -589,7 +595,7 @@ async fn measurement_task(
                 if !measurement_buffer.is_empty() {
                     let packet = DataPoint::weight_measurement(&measurement_buffer);
                     measurement_buffer.clear();
-                    packet.try_send_measurement(channel);
+                    packet.try_send_measurement(channels);
                 }
             }
             MeasurementTaskStatus::Tare => {
@@ -635,7 +641,7 @@ async fn measurement_task(
                     measurement_buffer.clear();
                     // Never await here: blocking would stall acquisition and
                     // silently time-compress the reported waveform.
-                    if packet.try_send_measurement(channel) {
+                    if packet.try_send_measurement(channels) {
                         dropped_packets = dropped_packets.saturating_add(1);
                     }
                 }
@@ -698,9 +704,9 @@ async fn measurement_task(
                     if !load_cell.apply_multi_point_calibration(points) {
                         error!("Failed to apply calibration points: {:?}", points);
                     } else {
-                        notify_calibration_factor(channel, load_cell.current_calibration_factor())
+                        notify_calibration_factor(channels, load_cell.current_calibration_factor())
                             .await;
-                        notify_calibration_points(channel, points).await;
+                        notify_calibration_points(channels, points).await;
                     }
                 } else {
                     info!("Calibration needs at least two points before applying.");
@@ -714,7 +720,7 @@ async fn measurement_task(
                         defmt::Debug2Format(&e)
                     );
                 } else {
-                    notify_calibration_factor(channel, load_cell.current_calibration_factor())
+                    notify_calibration_factor(channels, load_cell.current_calibration_factor())
                         .await;
                 }
                 critical_section::with(|cs| {
@@ -727,7 +733,7 @@ async fn measurement_task(
                 match load_cell.get_calibration_factor() {
                     Ok(factor) => {
                         DataPoint::from_response(Response::CalibrationFactor(factor))
-                            .send(channel)
+                            .send(channels)
                             .await;
                     }
                     Err(e) => {
@@ -744,7 +750,7 @@ async fn measurement_task(
                     (state.calibration_points, state.calibration_point_count)
                 });
 
-                notify_calibration_points(channel, &calibration_points[..calibration_point_count])
+                notify_calibration_points(channels, &calibration_points[..calibration_point_count])
                     .await;
                 if calibration_point_count > 0 {
                     info!(
@@ -772,7 +778,7 @@ async fn measurement_task(
 async fn apply_test_command(
     command: crimpdeq_core::progressor::TestCommand,
     load_cell: &mut sensor::Sensor<'static>,
-    channel: &'static DataPointChannel,
+    channels: &'static DataPointChannels,
 ) {
     use crimpdeq_core::progressor::{TestCommand, TestModeReport};
 
@@ -784,7 +790,7 @@ async fn apply_test_command(
             SAMPLES_PER_PACKET as u8,
         );
         DataPoint::from_response(Response::TestModeConfig(report))
-            .send(channel)
+            .send(channels)
             .await;
         return;
     }
@@ -797,21 +803,21 @@ async fn apply_test_command(
 }
 
 async fn notify_calibration_points(
-    channel: &'static DataPointChannel,
+    channels: &'static DataPointChannels,
     calibration_points: &[CalibrationPoint],
 ) {
     for (raw_value, weight) in calibration_points {
         debug!("Notifying calibration point: {:?}", (raw_value, weight));
         DataPoint::from_response(Response::CalibrationPoint(*raw_value, *weight))
-            .send(channel)
+            .send(channels)
             .await;
     }
 }
 
-async fn notify_calibration_factor(channel: &'static DataPointChannel, calibration_factor: f32) {
+async fn notify_calibration_factor(channels: &'static DataPointChannels, calibration_factor: f32) {
     debug!("Notifying calibration factor: {:?}", calibration_factor);
     DataPoint::from_response(Response::CalibrationFactor(calibration_factor))
-        .send(channel)
+        .send(channels)
         .await;
 }
 
@@ -822,7 +828,7 @@ async fn notify_calibration_factor(channel: &'static DataPointChannel, calibrati
 async fn gatt_events_task<P: PacketPool>(
     server: &Server<'_>,
     conn: &GattConnection<'_, '_, P>,
-    channel: &'static DataPointChannel,
+    channels: &'static DataPointChannels,
 ) -> Result<(), Error> {
     let control_point = server.progressor.control_point;
     loop {
@@ -879,7 +885,7 @@ async fn gatt_events_task<P: PacketPool>(
                 }
 
                 if let Some(response) = immediate_response {
-                    response.send(channel).await;
+                    response.send(channels).await;
                 }
             }
             _ => {}
@@ -899,12 +905,12 @@ async fn gatt_events_task<P: PacketPool>(
 async fn data_processing_task<P: PacketPool>(
     server: &Server<'_>,
     conn: &GattConnection<'_, '_, P>,
-    channel: &'static DataPointChannel,
+    channels: &'static DataPointChannels,
 ) {
     let data_point_handle = &server.progressor.data_point;
 
     loop {
-        let data_point = channel.receive().await;
+        let data_point = channels.receive().await;
         debug!("Sending Data Point: {:?}", data_point);
 
         // Send notification with the data packet

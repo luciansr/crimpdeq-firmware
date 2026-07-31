@@ -166,20 +166,20 @@ build behaves exactly as it did before the resampler existed**. The default buil
 ~16 packets/s and capped at 22 so a packet still fits one ATT notification
 (22 × 8 + 2 = 178 bytes, inside iOS's 182-byte payload).
 
-| Report rate | Samples/packet | Packets/s | Latency |
-| ----------- | -------------- | --------- | ------- |
-| 40 Hz  | 2  | 20   | 50 ms |
-| **80 Hz** (default) | **5** | **16** | **62.5 ms** |
-| 90 Hz  | 5  | 18   | 55 ms |
-| 125 Hz | 7  | 17.9 | 56 ms |
-| 160 Hz | 10 | 16   | 62.5 ms |
-| 250 Hz | 15 | 16.7 | 60 ms |
-| 320 Hz | 20 | 16   | 62.5 ms |
-| 500 Hz | 22 | 22.7 | 44 ms |
-| 1000 Hz| 22 | 45.5 | 22 ms |
+| Report rate | Samples/packet | Packets/s | Latency | Queue depth |
+| ----------- | -------------- | --------- | ------- | ----------- |
+| 40 Hz  | 2  | 20   | 50 ms   | 10 |
+| **80 Hz** (default) | **5** | **16** | **62.5 ms** | **8** |
+| 90 Hz  | 5  | 18   | 55 ms   | 9  |
+| 125 Hz | 7  | 17.9 | 56 ms   | 9  |
+| 160 Hz | 10 | 16   | 62.5 ms | 8  |
+| 250 Hz | 15 | 16.7 | 60 ms   | 9  |
+| 320 Hz | 20 | 16   | 62.5 ms | 8  |
+| 500 Hz | 22 | 22.7 | 44 ms   | 12 |
+| 1000 Hz| 22 | 45.5 | 22 ms   | 23 |
 
 Const assertions pin 80→5, 90→5, 320→20 and 1000→22 so the shipped configurations
-cannot drift.
+cannot drift, and pin every queue depth in the last column for the same reason.
 
 **API compatibility:** the real Tindeq Progressor reports at 80 Hz and third-party
 apps are written against that. Treat anything above as opt-in and verify it — see
@@ -187,14 +187,33 @@ apps are written against that. Treat anything above as opt-in and verify it — 
 
 ### Queueing
 
-The data-point queue is an `embassy_sync::Channel` ring buffer, 8 entries deep
-(~0.5 s at 16 packets/s). Measurement packets use a **non-blocking** send that
-discards the oldest packet under backpressure and counts the drops. Blocking there
-would stall the acquisition loop, and because timestamps come from a counter rather
-than a clock, a stall would emit contiguous timestamps across a discontinuous
-signal — silently time-compressing the waveform. Dropping makes the loss visible as
-a timestamp gap instead. Control responses keep the blocking send; they answer a
-specific request and must not be dropped.
+There are **two** `embassy_sync::Channel` ring buffers, not one, and the split is
+what makes "measurements may be dropped, command responses may not" a structural
+property rather than a rule someone has to remember.
+
+- **Measurements** — lossy. The send is non-blocking and discards the *oldest*
+  queued packet under backpressure, counting the drops. Blocking would stall the
+  acquisition loop, and because timestamps come from a counter rather than a
+  clock, a stall would emit contiguous timestamps across a discontinuous signal —
+  silently time-compressing the waveform. Dropping makes the loss visible as a
+  timestamp gap instead, which the test client detects.
+- **Control responses** — lossless, 4 deep, blocking send. They answer a specific
+  request, so a dropped one looks to the app like a command that did nothing. The
+  notification task `select`s control first, so a battery reply polled *during* a
+  measurement goes out ahead of the backlog instead of behind half a second of it.
+
+The measurement depth is derived from the report rate to hold a constant **~500 ms**
+of backlog (`rates::DATA_POINT_QUEUE_DEPTH`), not a constant packet count: eight
+packets is 500 ms at 80 Hz but only 176 ms at 1000 Hz, short enough that ordinary
+link transients — a phone starting a scan, a Wi-Fi coexistence burst — start costing
+samples. The default build is unaffected, still 8.
+
+Half a second is also the ceiling. There is nothing to retransmit: BLE's link layer
+already retries every PDU until acked, so the only loss is the drop the firmware
+chose. Releasing a packet later would plot it behind newer data and push the whole
+backlog further out — for live force telemetry a gap is honest and late data is not.
+If you ever need genuinely lossless capture at 1000 Hz, that is on-device logging to
+flash plus a download, not a deeper queue.
 
 ## Test mode (mocked ADC)
 

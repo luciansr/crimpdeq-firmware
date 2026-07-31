@@ -381,6 +381,34 @@ pub const REPORT_PERIOD_IS_WHOLE_US: bool = 1_000_000u32.is_multiple_of(REPORT_R
 /// Nominal notification rate, in packets per second, for startup logging.
 pub const PACKETS_PER_SECOND: u32 = REPORT_RATE_HZ / SAMPLES_PER_PACKET as u32;
 
+/// How much wall-clock backlog the data-point queue is sized to absorb.
+///
+/// The queue exists to ride out transient link stalls — a phone starting a scan,
+/// a Wi-Fi coexistence burst — not to store history. Half a second covers those
+/// while staying under the point where the added latency is worse than the gap
+/// it prevents: BLE cannot re-send what it never lost, so a packet released late
+/// is plotted behind newer data rather than recovered.
+const QUEUE_BUFFER_MS: u32 = 500;
+
+/// Depth of the data-point queue, in notifications.
+///
+/// Derived from the packet rate rather than fixed, because a fixed packet count
+/// buys wildly different amounts of time: eight packets is 500 ms at 80 Hz but
+/// only 176 ms at 1000 Hz, which is short enough that ordinary link transients
+/// start costing samples. Sizing by time makes every build equally tolerant.
+pub const DATA_POINT_QUEUE_DEPTH: usize = queue_depth(REPORT_RATE_HZ);
+
+/// Packets needed to cover [`QUEUE_BUFFER_MS`] at a report rate, rounded up.
+///
+/// Computed from the report rate directly rather than from [`PACKETS_PER_SECOND`],
+/// whose integer division truncates (1000 Hz reports 45 packets/s, not 45.45) and
+/// would quietly under-size the queue.
+const fn queue_depth(report_rate_hz: u32) -> usize {
+    let numerator = report_rate_hz * QUEUE_BUFFER_MS;
+    let denominator = samples_per_packet(report_rate_hz) as u32 * 1000;
+    numerator.div_ceil(denominator) as usize
+}
+
 // Every existing configuration must keep the packet size it shipped with, so
 // adopting the resampler cannot change any build's on-air behaviour.
 const _: () = assert!(samples_per_packet(80) == 5, "80 Hz must still pack 5");
@@ -390,3 +418,17 @@ const _: () = assert!(samples_per_packet(1000) == 22, "1000 Hz must still pack 2
 // And no rate may ever exceed what one ATT notification holds.
 const _: () = assert!(SAMPLES_PER_PACKET <= MAX_SAMPLES_PER_PACKET);
 const _: () = assert!(SAMPLES_PER_PACKET >= 1);
+
+// The default build must keep the depth it shipped with, and every rate must land
+// somewhere sane: deep enough to be worth having, shallow enough that the static
+// allocation stays in the low kilobytes (23 x 178 bytes at 1000 Hz).
+const _: () = assert!(queue_depth(80) == 8, "80 Hz must still queue 8 packets");
+const _: () = assert!(queue_depth(40) == 10);
+const _: () = assert!(queue_depth(90) == 9);
+const _: () = assert!(queue_depth(125) == 9);
+const _: () = assert!(queue_depth(160) == 8);
+const _: () = assert!(queue_depth(250) == 9);
+const _: () = assert!(queue_depth(320) == 8);
+const _: () = assert!(queue_depth(500) == 12);
+const _: () = assert!(queue_depth(1000) == 23);
+const _: () = assert!(DATA_POINT_QUEUE_DEPTH >= 8 && DATA_POINT_QUEUE_DEPTH <= 32);

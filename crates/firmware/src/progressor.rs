@@ -13,24 +13,79 @@
 pub use crimpdeq_core::progressor::{ControlOpCode, WEIGHT_MEASUREMENT_SIZE};
 use crimpdeq_core::progressor::{DEVICE_ID_SIZE, HEADER_SIZE, Response, parse_calibration_weight};
 use defmt::{Format, error, info};
+use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
 use esp_hal::time;
 use trouble_host::types::gatt_traits::{AsGatt, FromGatt, FromGattError};
 
-/// Depth of the data-point queue, in notifications.
+use crate::rates::DATA_POINT_QUEUE_DEPTH;
+
+/// Depth of the control-response queue, in notifications.
 ///
-/// This is a ring buffer of whole `DataPoint`s, so its cost scales with the
-/// packet size: at 22 samples per packet an entry is 178 bytes, and static SRAM
-/// on the C3 is not free.
+/// Control responses are answers to a specific command, so they arrive in ones
+/// and twos and are consumed immediately. Four is room for the deepest burst the
+/// API produces — a calibration query, which emits the factor followed by every
+/// stored point — without reserving memory that measurement traffic could use.
+const CONTROL_QUEUE_DEPTH: usize = 4;
+
+/// The two queues feeding the notification task.
 ///
-/// Eight entries is half a second of backlog at the nominal 16 packets/s. That
-/// is deliberately shallow. A deeper queue does not make the link faster — it
-/// just stores force readings until they are too stale to show anyone, while
-/// costing kilobytes. If BLE cannot keep up, the honest response is to drop old
-/// samples and let the timestamps show the gap, not to hoard them.
-const DATA_POINT_QUEUE_DEPTH: usize = 8;
-/// Channel used to send data points
-pub type DataPointChannel = Channel<NoopRawMutex, DataPoint, DATA_POINT_QUEUE_DEPTH>;
+/// They are **separate channels on purpose**, not one channel with a rule about
+/// what may be discarded. Measurement packets are dropped under backpressure and
+/// control responses never are; sharing a queue would make that invariant depend
+/// on which message happened to be at the head when the ring wrapped, and the
+/// eviction would silently swallow a battery reply that an app polled for while
+/// measuring. Splitting them makes it structural instead.
+pub struct DataPointChannels {
+    /// Weight-measurement packets. Lossy: see [`DataPoint::try_send_measurement`].
+    ///
+    /// A ring buffer of whole `DataPoint`s, so its cost scales with the packet
+    /// size — at 22 samples per packet an entry is 178 bytes, and static SRAM on
+    /// the C3 is not free. The depth is derived from the report rate to hold a
+    /// constant half second of backlog; see [`crate::rates::DATA_POINT_QUEUE_DEPTH`].
+    pub measurements: Channel<NoopRawMutex, DataPoint, DATA_POINT_QUEUE_DEPTH>,
+    /// Command responses. Lossless: senders wait for room.
+    pub control: Channel<NoopRawMutex, DataPoint, CONTROL_QUEUE_DEPTH>,
+}
+
+impl DataPointChannels {
+    /// Create both queues empty.
+    pub const fn new() -> Self {
+        Self {
+            measurements: Channel::new(),
+            control: Channel::new(),
+        }
+    }
+
+    /// Discard everything queued in both directions.
+    ///
+    /// Called around connect and disconnect: data staged for one client is
+    /// meaningless to the next, and a stale command response would arrive
+    /// unsolicited.
+    pub fn clear(&self) {
+        self.measurements.clear();
+        self.control.clear();
+    }
+
+    /// Take the next data point to notify, preferring control responses.
+    ///
+    /// `select` polls its futures in order, so a queued command answer goes out
+    /// ahead of backlogged measurements. That matters exactly when it is hardest
+    /// to get right: under the backpressure that made the measurement queue deep
+    /// in the first place, a battery or calibration reply would otherwise wait
+    /// behind up to half a second of force samples.
+    pub async fn receive(&self) -> DataPoint {
+        match select(self.control.receive(), self.measurements.receive()).await {
+            Either::First(data_point) | Either::Second(data_point) => data_point,
+        }
+    }
+}
+
+impl Default for DataPointChannels {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Number of samples packed into each BLE measurement packet.
 pub use crate::rates::SAMPLES_PER_PACKET;
@@ -438,8 +493,11 @@ impl DataPoint {
     /// there are few of them, and a dropped one looks to the client like a
     /// command that silently did nothing. Waiting is correct: the sender is not
     /// on the acquisition path.
-    pub async fn send(self, channel: &'static DataPointChannel) {
-        channel.send(self).await;
+    ///
+    /// This queue is never drained to make room for measurements, so waiting here
+    /// cannot be starved by acquisition backpressure.
+    pub async fn send(self, channels: &'static DataPointChannels) {
+        channels.control.send(self).await;
     }
 
     /// Queue a measurement packet without ever blocking, dropping the oldest
@@ -457,18 +515,22 @@ impl DataPoint {
     /// detectable, whereas silent time compression is not. Dropping the oldest
     /// rather than the newest keeps a live force display current.
     ///
+    /// Only the measurement queue is touched, so the packet evicted here is
+    /// always another measurement — never a pending command response.
+    ///
     /// Returns `true` if a packet had to be discarded.
-    pub fn try_send_measurement(self, channel: &'static DataPointChannel) -> bool {
+    pub fn try_send_measurement(self, channels: &'static DataPointChannels) -> bool {
+        let queue = &channels.measurements;
         // `TrySendError::Full` hands the packet back, so the common path costs
         // no copy beyond the move into the queue.
-        let Err(embassy_sync::channel::TrySendError::Full(packet)) = channel.try_send(self) else {
+        let Err(embassy_sync::channel::TrySendError::Full(packet)) = queue.try_send(self) else {
             return false;
         };
         // Full: make room by discarding the stalest packet, then retry. This
         // function has no `await` point, so on a cooperative executor no other
         // task can run between the receive and the send and steal the slot.
-        let _ = channel.try_receive();
-        let _ = channel.try_send(packet);
+        let _ = queue.try_receive();
+        let _ = queue.try_send(packet);
         true
     }
 

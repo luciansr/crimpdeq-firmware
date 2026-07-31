@@ -64,7 +64,11 @@ advertised-name prefix it matches (default `Progressor`).
   is counted as a gap, not as jitter — lumping them together hides both.
 - **gaps** counts timestamp steps larger than 1.5× the nominal period. The
   firmware drops packets rather than stalling acquisition when BLE cannot keep up,
-  precisely so that loss shows here instead of silently compressing time.
+  precisely so that loss shows here instead of silently compressing time. A gap is
+  always a whole packet — the queue holds packets, not samples — so one drop costs
+  `samples/packet` samples, 22–62.5 ms depending on the rate. The queue absorbs
+  ~500 ms of stall before any of that happens, and gaps are never a BLE
+  transmission failure: the link layer retries those invisibly.
 - Zero jitter is expected and correct: timestamps are derived from the resampler's
   output-sample counter, not read from a clock.
 
