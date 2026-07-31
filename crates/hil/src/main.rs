@@ -34,6 +34,7 @@ COMMANDS:
     measure                 record a run and report on what arrived
     waveform                reconfigure the synthetic load cell
     matrix                  sweep every waveform at this build's rates
+    rfd                     run a peak rate-of-force-development measurement
 
 MEASURE OPTIONS:
     --seconds N             recording length (default 10)
@@ -154,6 +155,7 @@ async fn run() -> Result<()> {
         "measure" => measure(&args).await,
         "waveform" => waveform(&args).await,
         "matrix" => matrix(&args).await,
+        "rfd" => rfd(&args).await,
         other => Err(format!("unknown command {other:?}\n\n{USAGE}").into()),
     }
 }
@@ -317,6 +319,51 @@ async fn waveform(args: &Args) -> Result<()> {
 
     device.disconnect().await;
     Ok(())
+}
+
+async fn rfd(args: &Args) -> Result<()> {
+    let mut device = connect(args).await?;
+
+    if let Some(shape) = args.shape {
+        device.set_waveform(shape).await?;
+        if let Some(amplitude) = args.amplitude {
+            device
+                .set_parameter(proto::SUB_SET_AMPLITUDE, amplitude)
+                .await?;
+        }
+        if let Some(noise) = args.noise {
+            device.set_parameter(proto::SUB_SET_NOISE, noise).await?;
+        }
+        device.restart_waveform().await?;
+        println!("  waveform   {}", shape.name());
+    }
+
+    println!("Measuring peak RFD (up to 10s) ...");
+    let answer = device
+        .request(
+            proto::CMD_START_PEAK_RFD,
+            |notification| matches!(notification, crimpdeq_hil::proto::Notification::RfdPeak(..)),
+            Duration::from_secs(10),
+        )
+        .await?;
+    device.command(proto::CMD_STOP_MEASUREMENT).await?;
+    device.disconnect().await;
+
+    match answer {
+        Some(crimpdeq_hil::proto::Notification::RfdPeak(kg_per_second, timestamp_us)) => {
+            println!();
+            println!("  peak RFD             {kg_per_second:.1} kg/s");
+            println!(
+                "  at                   {:.3} s into the run",
+                timestamp_us as f64 / 1e6
+            );
+            println!();
+            println!("  Note: the 0x02 payload layout is inferred, not specified.");
+            println!("  See docs/testing/tindeq-api-audit.md section 4.");
+            Ok(())
+        }
+        _ => Err("no 0x02 notification arrived within 10 s".into()),
+    }
 }
 
 async fn matrix(args: &Args) -> Result<()> {

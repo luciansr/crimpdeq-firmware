@@ -506,6 +506,113 @@ fn measurements_continue_across_a_control_command() {
 }
 
 // ---------------------------------------------------------------------------
+// Peak RFD. Previously accepted and silently dropped.
+// ---------------------------------------------------------------------------
+
+/// `0x67` must produce a `0x02` notification.
+///
+/// The regression this guards is silence: the opcode used to be decoded,
+/// acknowledged at the ATT layer and then discarded, so an app waiting on `0x02`
+/// waited forever with no error to display. Any well-formed answer is the fix;
+/// the assertion on its *value* is the next test.
+#[test]
+#[ignore = "requires a connected board"]
+fn a_peak_rfd_request_is_answered() {
+    let answer = with_device(|device| {
+        Box::pin(async move {
+            // A steep, known rise to measure.
+            device.set_waveform(Waveform::CriticalForce).await?;
+            device.set_parameter(proto::SUB_SET_AMPLITUDE, 45.0).await?;
+            device.set_parameter(proto::SUB_SET_NOISE, 0.0).await?;
+            device.restart_waveform().await?;
+
+            device
+                .request(
+                    proto::CMD_START_PEAK_RFD,
+                    |notification| matches!(notification, Notification::RfdPeak(..)),
+                    Duration::from_secs(10),
+                )
+                .await
+        })
+    });
+
+    let Some(Notification::RfdPeak(kg_per_second, _)) = answer else {
+        panic!("0x67 produced no 0x02 notification within 10 s");
+    };
+    assert!(
+        kg_per_second.is_finite() && kg_per_second > 0.0,
+        "peak RFD came back as {kg_per_second}"
+    );
+}
+
+/// The number has to be right, not merely present.
+///
+/// Critical force rises from rest to `amplitude` in ~0.4 s through a raised
+/// cosine, which peaks at `amplitude x pi / (2 x 0.4)` — about 177 kg/s at 45 kg.
+/// A generous band, because the device measures a decimated, noisy version of
+/// that curve, but tight enough to catch a slope computed over the wrong
+/// baseline: differencing adjacent samples instead would read in the thousands.
+#[test]
+#[ignore = "requires a connected board"]
+fn peak_rfd_matches_the_generated_slope() {
+    let answer = with_device(|device| {
+        Box::pin(async move {
+            device.set_waveform(Waveform::CriticalForce).await?;
+            device.set_parameter(proto::SUB_SET_AMPLITUDE, 45.0).await?;
+            device.set_parameter(proto::SUB_SET_NOISE, 0.0).await?;
+            device.restart_waveform().await?;
+
+            device
+                .request(
+                    proto::CMD_START_PEAK_RFD,
+                    |notification| matches!(notification, Notification::RfdPeak(..)),
+                    Duration::from_secs(10),
+                )
+                .await
+        })
+    });
+
+    let Some(Notification::RfdPeak(kg_per_second, _)) = answer else {
+        panic!("no peak RFD notification");
+    };
+    assert!(
+        (60.0..=400.0).contains(&kg_per_second),
+        "a ~177 kg/s generated rise measured as {kg_per_second:.0} kg/s"
+    );
+}
+
+/// A steady load develops no force, so the peak must not be some large number
+/// invented out of noise — the failure mode a too-short slope baseline produces.
+#[test]
+#[ignore = "requires a connected board"]
+fn a_constant_load_produces_almost_no_rfd() {
+    let answer = with_device(|device| {
+        Box::pin(async move {
+            device.set_waveform(Waveform::Constant).await?;
+            device.set_parameter(proto::SUB_SET_OFFSET, 25.0).await?;
+            device.set_parameter(proto::SUB_SET_NOISE, 0.05).await?;
+            device.restart_waveform().await?;
+
+            device
+                .request(
+                    proto::CMD_START_PEAK_RFD,
+                    |notification| matches!(notification, Notification::RfdPeak(..)),
+                    Duration::from_secs(10),
+                )
+                .await
+        })
+    });
+
+    let Some(Notification::RfdPeak(kg_per_second, _)) = answer else {
+        panic!("no peak RFD notification");
+    };
+    assert!(
+        kg_per_second < 40.0,
+        "a constant load reported {kg_per_second:.0} kg/s of force development;          the slope is being computed over too short a baseline"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Device information.
 // ---------------------------------------------------------------------------
 
@@ -523,9 +630,19 @@ fn device_answers_the_standard_information_commands() {
     });
 
     assert!(version.is_some_and(|v| !v.is_empty()), "no app version");
+
+    // The placeholder was twelve identical nibbles, shared by every unconfigured
+    // board, and it contradicted the advertised name. A real ID is unique and the
+    // name is formatted from it, so the two now agree by construction.
+    let id = id.expect("no Progressor ID");
+    assert_eq!(id.len(), 12, "expected six bytes of ID, got {id:?}");
+    assert_ne!(
+        id, "aaaaaaaaaaaa",
+        "still reporting the placeholder device ID"
+    );
     assert!(
-        id.is_some_and(|i| i.len() == 12),
-        "no six-byte Progressor ID"
+        id.as_bytes().windows(2).any(|pair| pair[0] != pair[1]),
+        "device ID {id} is a repeated byte, which is not a real serial"
     );
     assert!(
         battery.is_some_and(|mv| mv <= 6000),

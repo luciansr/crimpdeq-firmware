@@ -22,6 +22,8 @@ pub const NAME_PREFIX: &str = "Progressor";
 pub const CMD_TARE: u8 = 0x64;
 pub const CMD_START_MEASUREMENT: u8 = 0x65;
 pub const CMD_STOP_MEASUREMENT: u8 = 0x66;
+pub const CMD_START_PEAK_RFD: u8 = 0x67;
+pub const CMD_START_PEAK_RFD_SERIES: u8 = 0x68;
 pub const CMD_GET_APP_VERSION: u8 = 0x6B;
 pub const CMD_SAMPLE_BATTERY: u8 = 0x6F;
 pub const CMD_GET_PROGRESSOR_ID: u8 = 0x70;
@@ -32,6 +34,9 @@ pub const CMD_TEST_MODE: u8 = 0x7F;
 // Response codes (Data Point).
 pub const RES_COMMAND: u8 = 0x00;
 pub const RES_WEIGHT: u8 = 0x01;
+pub const RES_RFD_PEAK: u8 = 0x02;
+pub const RES_RFD_PEAK_SERIES: u8 = 0x03;
+pub const RES_LOW_POWER: u8 = 0x04;
 pub const RES_CALIBRATION_FACTOR: u8 = 0x05;
 pub const RES_CALIBRATION_POINT: u8 = 0x06;
 pub const RES_TEST_MODE_CONFIG: u8 = 0x7F;
@@ -123,6 +128,17 @@ pub enum Notification {
     CalibrationFactor(f32),
     /// One `(raw, kilograms)` calibration point.
     CalibrationPoint(f32, f32),
+    /// Peak rate of force development: `(kg/s, microseconds)`.
+    ///
+    /// The published API names response `0x02` but not its payload. This decodes
+    /// the layout the firmware sends — `f32` then `u32` — which is an inference
+    /// from the shape every other measurement uses, not a specification. See
+    /// `docs/testing/tindeq-api-audit.md`.
+    RfdPeak(f32, u32),
+    /// One entry of a peak-RFD series. Same caveat as [`Notification::RfdPeak`].
+    RfdPeakSeries(f32, u32),
+    /// The battery is empty and the device is about to power off.
+    LowPower,
     /// Test-mode configuration report.
     TestMode(Box<TestModeConfig>),
     /// A response code the harness does not model.
@@ -189,6 +205,13 @@ pub fn decode(payload: &[u8]) -> Result<Notification, DecodeError> {
             Notification::Weight(samples)
         }
         RES_COMMAND => Notification::Command(body.to_vec()),
+        RES_RFD_PEAK => {
+            Notification::RfdPeak(take_f32(body, 0, "rfd")?, take_u32(body, 4, "rfd time")?)
+        }
+        RES_RFD_PEAK_SERIES => {
+            Notification::RfdPeakSeries(take_f32(body, 0, "rfd")?, take_u32(body, 4, "rfd time")?)
+        }
+        RES_LOW_POWER => Notification::LowPower,
         RES_CALIBRATION_FACTOR => Notification::CalibrationFactor(take_f32(body, 0, "factor")?),
         RES_CALIBRATION_POINT => Notification::CalibrationPoint(
             take_f32(body, 0, "raw")?,
@@ -308,6 +331,26 @@ mod tests {
                 body: vec![9]
             })
         );
+    }
+
+    /// The layout is an inference from the API's other measurements, so pin it:
+    /// if the firmware's encoding drifts, this fails rather than silently
+    /// decoding garbage.
+    #[test]
+    fn decodes_a_peak_rfd_response() {
+        let mut payload = vec![RES_RFD_PEAK, 8];
+        payload.extend_from_slice(&176.5f32.to_le_bytes());
+        payload.extend_from_slice(&412_500u32.to_le_bytes());
+
+        assert_eq!(
+            decode(&payload).unwrap(),
+            Notification::RfdPeak(176.5, 412_500)
+        );
+    }
+
+    #[test]
+    fn decodes_a_low_power_warning() {
+        assert_eq!(decode(&[RES_LOW_POWER, 0]).unwrap(), Notification::LowPower);
     }
 
     #[test]
