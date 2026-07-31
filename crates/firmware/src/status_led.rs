@@ -125,25 +125,23 @@ impl<'d> StatusLed<'d> {
 
     /// Pick the colour for a status, folding in the test-mode indication.
     ///
-    /// In test mode every non-measuring state is forced to the magenta
-    /// test-mode colour, and measuring keeps its load-mapped colour so the
-    /// waveform stays visible — but blinks through magenta, so a mocked device
-    /// still announces itself.
+    /// Test mode is an *overlay*, not a replacement: one magenta frame in every
+    /// eight marks the device as mocked, and the other seven show the state it is
+    /// actually in.
+    ///
+    /// This used to force every non-measuring state to solid magenta, which made
+    /// the mock unmistakable but erased the distinction between advertising and
+    /// connected — the two states you most need to tell apart when a link is
+    /// flapping. A connection that drops and re-establishes repeatedly looked
+    /// exactly like a device sitting idle. Now it reads as green flicking to blue.
     fn colour_for(&self, status: DeviceStatus) -> Rgb {
         if !self.test_mode {
             return status.color(self.phase);
         }
-        match status {
-            DeviceStatus::Measuring { .. } => {
-                // One magenta frame in every eight keeps the mock identifiable
-                // without hiding the load.
-                if self.phase.is_multiple_of(8) {
-                    TEST_MODE_COLOR
-                } else {
-                    status.color(self.phase)
-                }
-            }
-            _ => TEST_MODE_COLOR,
+        if self.phase.is_multiple_of(8) {
+            TEST_MODE_COLOR
+        } else {
+            status.color(self.phase)
         }
     }
 

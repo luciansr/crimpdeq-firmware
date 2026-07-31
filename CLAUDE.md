@@ -426,6 +426,22 @@ PR** — opening PRs is the maintainer's job, not an agent's. Host tests: 132 in
 
 ### Open defects
 
+**[`ISSUES.md`](ISSUES.md) is the list**, one issue per section, each written to be
+raised upstream on its own with its capture or failing test attached. Currently:
+
+1. **A client's Shutdown command strands the device** — *confirmed, high impact*.
+   app.crimpdeq.com sends `0x6E` as disconnect cleanup; the firmware deep-sleeps
+   with no wake source, so a routine app disconnect requires physically
+   power-cycling the board.
+2. **The BLE link re-establishes repeatedly** — *observed, cause not established*.
+   Six connections and zero control commands in 75 s; this is what "the board
+   ignores my Measure click" actually is.
+3. **A run's timestamps do not start at zero** — *confirmed, cause not established*.
+4. **The idle timeout runs while connected** — *behavioural*.
+
+Keep that file honest: it distinguishes confirmed from hypothesised, and says
+where a cause is not yet established rather than guessing.
+
 **A run's timestamps do not start at zero.** `a_run_starts_its_clock_from_zero` in
 `crates/hil` fails on purpose — it is a red test for red behaviour, not a flake.
 A controlled run (stop, wait 300 ms, start, keep the first packet) reports a first

@@ -367,7 +367,12 @@ async fn main(spawner: Spawner) -> ! {
                         let mut state = DEVICE_STATE.borrow_ref_mut(cs);
                         state.stop_measurement();
                         state.on_ble_disconnected();
-                        debug!("BLE connection closed, inactivity timer restarted");
+                        // Info, not debug: this pairs with "BLE connection
+                        // established" above, and the two together are how a
+                        // flapping link is diagnosed. Hiding the closing half
+                        // behind debug meant a capture showed six connections
+                        // and no disconnections, which reads as six clients.
+                        info!("BLE connection closed, inactivity timer restarted");
                     });
                 }
                 Err(e) => {
