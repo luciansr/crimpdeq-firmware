@@ -28,6 +28,12 @@ use esp_storage::FlashStorage;
 use panic_rtt_target as _;
 use trouble_host::prelude::*;
 
+// Both sleeps this binary can request — the low-battery shutdown and the idle
+// timeout — are compiled out of a test-mode build, which is on a bench and must
+// not strand itself. A client's explicit Shutdown still sleeps; it goes through
+// `progressor.rs`.
+#[cfg(not(feature = "test-mode"))]
+use crate::progressor::SleepReason;
 use crate::{
     ble::{CONNECTIONS_MAX, L2CAP_CHANNELS_MAX, L2CAP_MTU, Server, advertise},
     progressor::{
@@ -39,7 +45,6 @@ use crate::{
         MAX_CALIBRATION_POINTS,
         MeasurementTaskStatus,
         RfdMode,
-        SleepReason,
         SleepState,
         WeightMeasurementBatch,
     },
@@ -494,6 +499,23 @@ async fn deep_sleep_task(mut rtc: Rtc<'static>) {
                     );
 
                     if inactivity_ms >= IDLE_TIMEOUT_MS {
+                        // Test mode does not strand itself. `sleep_deep(&[])`
+                        // arms no wake source and takes USB Serial/JTAG down
+                        // with it, so an idle bench board vanishes from the air
+                        // *and* from the debugger until a human presses reset.
+                        // Same reasoning as the battery concession: on a board
+                        // that exists to be tested, a sleep nobody asked for
+                        // costs a physical unplug. A client's explicit Shutdown
+                        // is untouched and still sleeps.
+                        #[cfg(feature = "test-mode")]
+                        critical_section::with(|cs| {
+                            warn!(
+                                "TEST MODE: idle for {:?} ms; staying awake instead of deep sleeping",
+                                inactivity_ms
+                            );
+                            DEVICE_STATE.borrow_ref_mut(cs).record_activity();
+                        });
+                        #[cfg(not(feature = "test-mode"))]
                         critical_section::with(|cs| {
                             DEVICE_STATE
                                 .borrow_ref_mut(cs)
