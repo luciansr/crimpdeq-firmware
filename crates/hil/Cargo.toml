@@ -1,0 +1,20 @@
+[package]
+name        = "crimpdeq-hil"
+version     = "0.1.0"
+edition     = "2024"
+description = "Hardware-in-the-loop test harness: flashes a board, drives it over BLE, and asserts on what it actually does"
+publish     = false
+
+# Deliberately not a dependant of `crimpdeq-core`. The wire format is decoded by
+# an independent implementation in `proto`, so an encoding bug in core cannot
+# hide by being shared with the thing that checks it. The only values borrowed
+# from the firmware are feature names and expected rates, which are data, not
+# behaviour.
+[dependencies]
+btleplug = "0.11"
+futures  = "0.3"
+tokio    = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+uuid     = "1"
+
+[lib]
+doctest = false

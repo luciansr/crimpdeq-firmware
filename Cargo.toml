@@ -1,10 +1,13 @@
 [workspace]
 resolver = "2"
-members  = ["crates/firmware", "crates/core"]
+members  = ["crates/firmware", "crates/core", "crates/hil"]
 # Bare `cargo` commands (test, build, clippy) operate on the host-testable `core`
 # crate, so `cargo test` from the repo root "just works" — no target flags. The
 # firmware targets the ESP32-C3 and is built from `crates/firmware/`, whose own
 # `.cargo/config.toml` sets the chip target and the probe-rs runner.
+# `crates/hil` is a host-side harness that needs a board attached, so it is a
+# member (for `cargo test -p crimpdeq-hil`) but not a default member: bare
+# `cargo test` must stay fast and hardware-free.
 default-members = ["crates/core"]
 
 # Build profiles must live at the workspace root — Cargo ignores `[profile.*]`
