@@ -433,9 +433,12 @@ raised upstream on its own with its capture or failing test attached. Currently:
    app.crimpdeq.com sends `0x6E` as disconnect cleanup; the firmware deep-sleeps
    with no wake source, so a routine app disconnect requires physically
    power-cycling the board.
-2. **The BLE link re-establishes repeatedly** — *observed, cause not established*.
-   Six connections and zero control commands in 75 s; this is what "the board
-   ignores my Measure click" actually is.
+2. **Every StartMeasurement is immediately followed by StopMeasurement** —
+   *confirmed*. The link is healthy and every command arrives; the client cancels
+   the run before it can report. This is what "the board ignores my Measure
+   click" actually is. An earlier connection-churn hypothesis was disproved by
+   instrumenting the connection `select`; ISSUES.md records it as superseded so
+   it is not re-investigated.
 3. **A run's timestamps do not start at zero** — *confirmed, cause not established*.
 4. **The idle timeout runs while connected** — *behavioural*.
 

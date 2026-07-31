@@ -8,7 +8,10 @@ use crimpdeq_core::{progressor::Response, resample::Decimator, sensor::LoadCell}
 use critical_section::Mutex;
 use defmt::{debug, error, info, warn};
 use embassy_executor::Spawner;
-use embassy_futures::{join::join, select::select};
+use embassy_futures::{
+    join::join,
+    select::{Either, select},
+};
 use embassy_time::{Duration, Timer};
 use esp_hal::{
     Async,
@@ -355,13 +358,26 @@ async fn main(spawner: Spawner) -> ! {
                     critical_section::with(|cs| {
                         DEVICE_STATE.borrow_ref_mut(cs).on_ble_connected();
                     });
-                    // run until any task ends (usually because the connection has been closed),
-                    // then return to advertising state.
-                    select(
+                    // Run until either task ends, then return to advertising.
+                    //
+                    // Which one ended matters and used to be discarded. `select`
+                    // completes on *either* future, and the loop then drops the
+                    // connection — so an early return in the notification path
+                    // tears down a link the central still considers healthy, and
+                    // from the outside that is indistinguishable from the client
+                    // disconnecting. Naming the arm is what separates "the app
+                    // went away" from "we hung up on it".
+                    match select(
                         gatt_events_task(&server, &conn, channels),
                         data_processing_task(&server, &conn, channels),
                     )
-                    .await;
+                    .await
+                    {
+                        Either::First(_) => info!("Link ended: GATT event task returned"),
+                        Either::Second(_) => {
+                            warn!("Link ended: notification task returned — we dropped the link")
+                        }
+                    }
                     channels.clear();
                     critical_section::with(|cs| {
                         let mut state = DEVICE_STATE.borrow_ref_mut(cs);

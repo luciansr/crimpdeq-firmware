@@ -60,7 +60,44 @@ Predates the current work (`52ca39e`).
 
 ---
 
-## 2. The BLE link re-establishes repeatedly — *observed, cause not established*
+## 2. Every StartMeasurement is immediately followed by StopMeasurement — *confirmed*
+
+**Symptom.** Clicking "Measure" in an app appears to do nothing, and it takes
+several attempts before a measurement runs.
+
+**Cause.** The commands arrive fine and the link is healthy. The client sends
+`StopMeasurement` straight after `StartMeasurement`, so the run is cancelled
+before it can report anything. Captured with the link stable throughout:
+
+```
+[INFO ] Control Point Received: "StartMeasurement"
+[INFO ] Control Point Received: "StopMeasurement"
+[INFO ] Control Point Received: "StartMeasurement"
+[INFO ] Control Point Received: "StopMeasurement"
+...
+```
+
+Ten such pairs in one session. The status LED corroborates it independently: it
+stays green (connected) and never moves into the load-mapped green→yellow→red of
+an active measurement, because no measurement survives long enough to produce load.
+
+**Whose bug this is, is not yet established.** Either the client's Measure control
+is a toggle being driven twice per click, or it issues a defensive `StopMeasurement`
+before each start and the two race. Worth capturing the client's GATT writes to
+tell those apart before raising anything upstream.
+
+**Superseded hypothesis, recorded so it is not re-investigated.** This was
+originally written up as the BLE link re-establishing repeatedly, on the strength
+of a 75 s capture showing six `BLE connection established` and zero
+`Control Point Received`. The suspected mechanism was that `select` over
+`gatt_events_task` and `data_processing_task` completes on *either* future, so an
+early return in the notification path would tear down a healthy link. Logging
+which arm returned **disproved it**: across a full session of clicking, no arm ever
+returned and the link never dropped. The original capture is still unexplained —
+most likely a client reconnecting during setup — but it is not what makes Measure
+appear to fail.
+
+## 2b. Historical: the BLE link re-establishing — *not reproduced*
 
 **Symptom.** Commands appear to be ignored: the first "Measure" click in an app
 does nothing, and it takes several attempts to start a measurement.
