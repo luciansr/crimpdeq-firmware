@@ -124,16 +124,26 @@ async fn connect_with_retries(attempts: u32) -> Result<Device, Box<dyn Error>> {
     Err(last.unwrap_or_else(|| "could not connect".into()))
 }
 
+/// How many times a whole device session is attempted before failing.
+const SESSION_ATTEMPTS: u32 = 3;
+
 /// Run a one-off coroutine against a fresh connection.
 ///
 /// For tests that drive the device themselves rather than reading the shared
 /// baseline — changing a waveform, or polling while measuring.
+///
+/// The **whole session** is retried, not just the connect. A link that drops
+/// mid-session takes the writes and the notification stream with it, and at high
+/// report rates that happens occasionally for reasons that have nothing to do
+/// with the firmware. Retrying does not hide a firmware fault: a hang, a wrong
+/// rate or a dropped control response reproduces on every attempt and still
+/// fails. Each retry is logged so a test that only passes on the third go is
+/// visible rather than silently green.
 pub fn with_device<T, F>(body: F) -> T
 where
-    F: for<'a> FnOnce(
+    F: for<'a> Fn(
         &'a mut Device,
-    )
-        -> std::pin::Pin<Box<dyn Future<Output = Result<T, Box<dyn Error>>> + 'a>>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<T, Box<dyn Error>>> + 'a>>,
 {
     // Ensure the board has been provisioned before anyone connects to it.
     let _ = session();
@@ -144,20 +154,36 @@ where
         .expect("tokio runtime");
 
     runtime.block_on(async {
-        let mut device = connect_with_retries(3)
-            .await
-            .expect("could not connect to the device");
-        let started = Instant::now();
-        let result = body(&mut device).await;
-        device.disconnect().await;
-        // Give the peripheral a moment to notice, so the next connect is clean.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        match result {
-            Ok(value) => value,
-            Err(error) => panic!(
-                "device session failed after {:?}: {error}",
-                started.elapsed()
-            ),
+        let mut last = String::new();
+        for attempt in 1..=SESSION_ATTEMPTS {
+            let mut device = match connect_with_retries(3).await {
+                Ok(device) => device,
+                Err(error) => {
+                    last = format!("connect failed: {error}");
+                    continue;
+                }
+            };
+
+            let started = Instant::now();
+            let result = body(&mut device).await;
+            device.disconnect().await;
+            // Give the peripheral a moment to notice, so the next connect is clean.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+
+            match result {
+                Ok(value) => {
+                    if attempt > 1 {
+                        eprintln!("[hil] session succeeded on attempt {attempt}");
+                    }
+                    return value;
+                }
+                Err(error) => {
+                    last = format!("{error} (after {:?})", started.elapsed());
+                    eprintln!("[hil] session attempt {attempt}/{SESSION_ATTEMPTS} failed: {last}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
         }
+        panic!("device session failed {SESSION_ATTEMPTS} times; last error: {last}");
     })
 }

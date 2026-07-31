@@ -265,7 +265,7 @@ For long captures the host client is better suited — it decodes and analyses a
 goes, rather than leaving you a wall of hex:
 
 ```bash
-python tools/ble_test_client/crimpdeq_client.py measure --seconds 30 --csv run.csv
+cargo run -p crimpdeq-hil -- measure --seconds 30
 ```
 
 ---

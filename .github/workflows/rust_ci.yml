@@ -44,6 +44,31 @@ jobs:
       - name: Clippy (no default features)
         run: cargo clippy -p crimpdeq-core --no-default-features -- -D warnings
 
+  # The hardware-in-the-loop harness. Its hardware tests are `#[ignore]`d and
+  # there is no board here, so CI runs the host-testable half: the independent
+  # wire-format decoder, the capture statistics, and the build matrix's own
+  # consistency. Those are what the hardware assertions are written against, so
+  # a break in them would quietly weaken every hardware test.
+  hil:
+    name: HIL | test + clippy (host half)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: clippy
+      - name: Install BLE build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - name: Enable caching
+        uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test -p crimpdeq-hil --lib
+      - name: Clippy
+        run: cargo clippy -p crimpdeq-hil --all-targets -- -D warnings
+
   # Firmware binary for the ESP32-C3. Built from `crates/firmware/`, whose
   # `.cargo/config.toml` sets the chip target, the linker flags and build-std.
   # One job per board so each supported wiring keeps compiling.

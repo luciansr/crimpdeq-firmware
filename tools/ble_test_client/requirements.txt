@@ -1,3 +1,0 @@
-# Host-side BLE test client. Nothing else is needed — the spectral checks are
-# implemented directly so numpy/scipy are not required.
-bleak>=0.22

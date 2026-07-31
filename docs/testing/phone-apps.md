@@ -24,8 +24,7 @@ Set a waveform that looks like a real pull, so the apps have something plausible
 to render. Over the host client:
 
 ```bash
-cd tools/ble_test_client
-python crimpdeq_client.py waveform --shape critical-force --amplitude 45 --noise 0.3
+cargo run -p crimpdeq-hil -- waveform --shape critical-force --amplitude 45 --noise 0.3
 ```
 
 Or by hand in nRF Connect: write `7F0107` (critical force), `7F0200003442`
@@ -138,7 +137,7 @@ even spacing, no gaps and the right tone frequency, the firmware side is sound a
 anything the phone app gets wrong is the app:
 
 ```bash
-python crimpdeq_client.py measure --seconds 20 --frequency 3
+cargo run -p crimpdeq-hil -- measure --seconds 20 --frequency 3
 ```
 
 Then compare against what the app displays.

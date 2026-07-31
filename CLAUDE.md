@@ -11,7 +11,7 @@ using the [Tindeq Progressor API].
 
 ## Workspace layout
 
-This is a two-crate Cargo workspace. The **repo root defaults to the host target**,
+This is a three-crate Cargo workspace. The **repo root defaults to the host target**,
 so `cargo test` from the root "just works" with no flags:
 
 - **`crates/firmware`** — the firmware binary (`package = crimpdeq`). `no_std`/`no_main`,
@@ -25,6 +25,11 @@ so `cargo test` from the root "just works" with no flags:
   `defmt` dependency. The firmware plugs concrete hardware types in; tests plug mocks in.
   Logic is extracted here **as the firmware adopts it** — nothing is mirrored that the
   firmware doesn't use.
+- **`crates/hil`** (`package = crimpdeq-hil`) — the hardware-in-the-loop harness and
+  the `crimpdeq` BLE client. Host-side `std`, needs a board attached, so its hardware
+  tests are `#[ignore]`d and it is **not** a default workspace member: bare
+  `cargo test` stays fast and hardware-free. See
+  [`crates/hil/README.md`](crates/hil/README.md).
 
 Build profiles (`[profile.*]`) live in the **root** `Cargo.toml`: Cargo ignores profiles
 declared in a non-root workspace member, so keeping them at the root is what actually
@@ -60,7 +65,26 @@ cargo +nightly run --release            # flash + RTT logs via probe-rs
 
 # Format check (as CI runs it), from the repo root
 cargo +nightly fmt --all -- --check
+
+# Hardware-in-the-loop: builds, flashes, and drives a real board over BLE.
+# One board and one radio, hence --test-threads=1.
+cargo test -p crimpdeq-hil -- --ignored --test-threads=1
+CRIMPDEQ_HIL_CONFIG=decimate-4 cargo test -p crimpdeq-hil -- --ignored --test-threads=1
 ```
+
+Three layers of test, and each catches what the others cannot:
+
+| Layer | Command | Catches |
+| ----- | ------- | ------- |
+| Host unit tests | `cargo test` | Logic: resampling arithmetic, waveform shapes, protocol codec, calibration |
+| Compile-time guards | CI `rate-guards` job | Configurations that must not build (a fractional rate ratio) |
+| Hardware-in-the-loop | `cargo test -p crimpdeq-hil -- --ignored` | Anything needing a real executor, radio and clock |
+
+The third layer is not optional insurance. The mock load cell once returned samples
+with no `await` that yields, turning the measurement loop into a spin that starved
+embassy's cooperative executor and killed the BLE link — with no panic and no
+disconnect event. It passed every host test, because host tests never run an
+executor. Only silicon showed it.
 
 ## Boards
 
@@ -274,14 +298,11 @@ enum has no such variant, so `0x7F` falls through the existing unknown-opcode pa
 and the production API surface is byte-identical.
 
 ```bash
-cd tools/ble_test_client
-pip install -r requirements.txt
-
-python crimpdeq_client.py info                                    # is this a test build?
-python crimpdeq_client.py waveform --shape sine --frequency 3 --amplitude 20 --offset 0
-python crimpdeq_client.py measure --seconds 20 --frequency 3      # did the tone survive?
-python crimpdeq_client.py waveform --shape critical-force --amplitude 45 --noise 0.3
-python crimpdeq_client.py matrix                                  # sweep every waveform
+cargo run -p crimpdeq-hil -- info                                 # is this a test build?
+cargo run -p crimpdeq-hil -- waveform --shape sine --frequency 3 --amplitude 20 --offset 0
+cargo run -p crimpdeq-hil -- measure --seconds 20 --frequency 3   # did the tone survive?
+cargo run -p crimpdeq-hil -- waveform --shape critical-force --amplitude 45 --noise 0.3
+cargo run -p crimpdeq-hil -- matrix                               # sweep every waveform
 ```
 
 By hand in nRF Connect, write to the Control Point: `7F0101` selects sine, `7F09`
@@ -333,9 +354,9 @@ in [`docs/hardware/`](docs/hardware/README.md), plus
   checklists, and what breaks as the report rate rises above 80 Hz.
 - [`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) — where the
   implementation conforms to the published Progressor API and where it deviates.
-- [`tools/ble_test_client/`](tools/ble_test_client/README.md) — host client that
-  measures the observed report rate, timestamp jitter, dropped packets and whether
-  a generated tone survives the resampler.
+- [`crates/hil/`](crates/hil/README.md) — the hardware-in-the-loop suite and the
+  `crimpdeq` BLE client: measures the observed report rate, timestamp jitter,
+  dropped packets and whether a generated tone survives the resampler.
 
 ## Roadmap (multi-sensor support)
 
