@@ -116,10 +116,10 @@ mod mock {
     use crimpdeq_core::sensor::{
         LoadCell,
         mock::MockLoadCell,
-        paced::{Paced, Pacer},
+        paced::{Paced, Pacer, Schedule},
         waveform::WaveformConfig,
     };
-    use embassy_time::{Duration, Ticker};
+    use embassy_time::{Instant, Timer};
 
     use crate::rates::ADC_RATE_HZ;
 
@@ -152,23 +152,32 @@ mod mock {
 
     /// Paces the mock from the embassy timer at the acquisition rate.
     ///
-    /// A [`Ticker`] rather than a delay per sample: it tracks absolute
-    /// deadlines, so the rate does not drift by however long generating each
-    /// sample took. This is the half of the pacing that needs a clock, which is
-    /// why it lives here — `crates/core` is deliberately clock-free, and holds
-    /// the [`Paced`] wrapper and the host tests for the invariant instead.
-    pub struct TickerPacer(Ticker);
+    /// This is the half of the pacing that needs a clock, which is why it lives
+    /// here — `crates/core` is deliberately clock-free, and holds the [`Paced`]
+    /// wrapper, the [`Schedule`] arithmetic and the host tests for both.
+    ///
+    /// Deliberately **not** an embassy `Ticker`. A `Ticker` advances its
+    /// deadline by one period per tick and never skips, so the ticks that came
+    /// due while a run was stopped were all still owed and got read back to back
+    /// at the start of the next run. [`Schedule`] documents the measurements.
+    pub struct TimerPacer(Schedule);
 
-    impl TickerPacer {
+    impl TimerPacer {
         /// A pacer ticking at the compile-time acquisition rate.
         pub fn at_adc_rate() -> Self {
-            Self(Ticker::every(Duration::from_hz(ADC_RATE_HZ as u64)))
+            Self(Schedule::new(ADC_RATE_HZ, Instant::now().as_micros()))
         }
     }
 
-    impl Pacer for TickerPacer {
+    impl Pacer for TimerPacer {
+        /// The deadline is always in the future, so this always suspends.
         async fn wait_next(&mut self) {
-            self.0.next().await;
+            let deadline = self.0.next_deadline(Instant::now().as_micros());
+            Timer::at(Instant::from_micros(deadline)).await;
+        }
+
+        fn reset(&mut self) {
+            self.0.reset(Instant::now().as_micros());
         }
     }
 
@@ -180,12 +189,12 @@ mod mock {
     /// [`ADC_RATE_HZ`]. Used bare, the mock returns instantly and turns that loop
     /// into an `await`-free spin that starves every other task. See
     /// [`crimpdeq_core::sensor::paced`] for the full account and the tests.
-    pub struct MockSensor<'d>(Paced<MockLoadCell<esp_storage::FlashStorage<'d>>, TickerPacer>);
+    pub struct MockSensor<'d>(Paced<MockLoadCell<esp_storage::FlashStorage<'d>>, TimerPacer>);
 
     impl<'d> MockSensor<'d> {
         /// Wrap a mock, pacing it at the compile-time acquisition rate.
         pub fn new(inner: MockLoadCell<esp_storage::FlashStorage<'d>>) -> Self {
-            Self(Paced::new(inner, TickerPacer::at_adc_rate()))
+            Self(Paced::new(inner, TimerPacer::at_adc_rate()))
         }
 
         /// The waveform currently being generated.
@@ -197,11 +206,6 @@ mod mock {
         pub fn set_config(&mut self, config: WaveformConfig) {
             self.0.inner_mut().set_config(config);
         }
-
-        /// Restart the waveform from the beginning of its cycle.
-        pub fn restart_waveform(&mut self) {
-            self.0.inner_mut().restart();
-        }
     }
 
     impl LoadCell for MockSensor<'_> {
@@ -209,6 +213,11 @@ mod mock {
 
         async fn read_raw(&mut self) -> Result<i32, Self::Error> {
             self.0.read_raw().await
+        }
+
+        /// Resynchronise the pacer and restart the waveform, via [`Paced`].
+        fn start_run(&mut self) {
+            self.0.start_run();
         }
 
         fn to_kg(&self, raw: i32) -> f32 {

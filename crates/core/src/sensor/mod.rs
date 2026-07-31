@@ -49,6 +49,20 @@ pub trait LoadCell {
     /// a loop paces the caller at the ADC's acquisition rate.
     async fn read_raw(&mut self) -> Result<i32, Self::Error>;
 
+    /// Prepare for the first sample of a measurement run.
+    ///
+    /// The measurement loop calls this when it observes a new measurement epoch,
+    /// alongside resetting the resampler and before the run's first
+    /// [`read_raw`](LoadCell::read_raw). It makes the run boundary — which the
+    /// firmware already knows about — visible to the driver.
+    ///
+    /// Real drivers need nothing here, hence the no-op default: they wait on the
+    /// converter's own ready signal, and none of the supported chips has a
+    /// conversion FIFO, so an idle stretch leaves at most one conversion waiting.
+    /// A driver that keeps a schedule of its own must resynchronise it here —
+    /// see `paced::Schedule` for what goes wrong otherwise.
+    fn start_run(&mut self) {}
+
     /// Convert an untared raw reading to kilograms with the current tare and
     /// calibration factor.
     fn to_kg(&self, raw: i32) -> f32;

@@ -34,6 +34,102 @@ use super::LoadCell;
 pub trait Pacer {
     /// Wait until the next sample is due.
     async fn wait_next(&mut self);
+
+    /// Resynchronise the schedule to now, at the start of a measurement run.
+    ///
+    /// Required rather than defaulted: a pacer owns a clock, the loop stops
+    /// polling it between runs, and what to do about the gap is exactly the
+    /// decision an implementor must not make by accident. See [`Schedule`].
+    fn reset(&mut self);
+}
+
+/// The deadline arithmetic behind a [`Pacer`], kept clock-free so it can be
+/// host-tested.
+///
+/// A pacer needs a clock and a timer, which is why the implementation lives in
+/// the firmware. What went wrong, though, was not the waiting — it was the
+/// bookkeeping around it, and that is pure arithmetic. So the arithmetic lives
+/// here with its tests, and the firmware supplies only "sleep until this
+/// instant".
+///
+/// # The bug this exists to prevent
+///
+/// This was written with embassy's `Ticker`, whose `next()` advances its
+/// deadline by exactly one period per tick and never skips a missed one. The
+/// measurement loop polls the pacer **only while a run is active**, so every
+/// second spent stopped left `rate_hz` ticks already due. The next run then read
+/// them back to back, as fast as the CPU could synthesise samples.
+///
+/// Measured on a XIAO ESP32-C3 at 320 Hz: a 30 s pause made the following run
+/// dump ~9600 samples in under a second, overrun the 8-packet queue, log 2928
+/// dropped packets blamed on BLE, and open its timeline ~30 s from zero — the
+/// first delivered timestamp was 6 439 062 µs where the API contract says 1562 µs.
+/// Everything downstream still looked perfect, because counter-derived
+/// timestamps stay evenly spaced no matter how fast the samples behind them
+/// arrive.
+///
+/// Real drivers cannot do this: they wait on DRDY and the converter has no
+/// backlog to hand back. It is a mock-only failure — and a mock that
+/// time-compresses the start of every run is lying about the one thing it exists
+/// to exercise.
+///
+/// [`next_deadline`](Schedule::next_deadline) therefore **drops** missed ticks
+/// instead of replaying them. Falling behind costs the samples that were never
+/// taken, which is the truth; it does not manufacture them later at the wrong
+/// speed.
+pub struct Schedule {
+    period_us: u64,
+    next_us: u64,
+}
+
+impl Schedule {
+    /// A schedule ticking at `rate_hz`, with its first sample one period from
+    /// `now_us`.
+    pub fn new(rate_hz: u32, now_us: u64) -> Self {
+        let period_us = period_us(rate_hz);
+        Self {
+            period_us,
+            next_us: now_us.saturating_add(period_us),
+        }
+    }
+
+    /// The interval between samples, in microseconds.
+    pub const fn period_us(&self) -> u64 {
+        self.period_us
+    }
+
+    /// Restart the schedule from `now_us`, discarding any accumulated lateness.
+    pub fn reset(&mut self, now_us: u64) {
+        self.next_us = now_us.saturating_add(self.period_us);
+    }
+
+    /// The instant to sleep until for the next sample.
+    ///
+    /// Always **strictly** in the future, which is what keeps the caller's wait
+    /// a real suspension point rather than an immediate return — the property
+    /// [`Paced`] exists to guarantee. On schedule the deadline advances by
+    /// exactly one period, so the rate does not drift by however long producing
+    /// each sample took; behind schedule it resynchronises to `now_us` and the
+    /// missed ticks are gone.
+    pub fn next_deadline(&mut self, now_us: u64) -> u64 {
+        if self.next_us <= now_us {
+            self.next_us = now_us.saturating_add(self.period_us);
+        }
+        let deadline = self.next_us;
+        self.next_us = deadline.saturating_add(self.period_us);
+        deadline
+    }
+}
+
+/// Sample period for `rate_hz`, rounded to the nearest microsecond.
+///
+/// Every rate the mock offers (80, 250, 320, 1000 Hz) divides 1 000 000 exactly,
+/// so the rounding is currently inert; it is here so an odd rate degrades into a
+/// microsecond of wall-clock error rather than a panic. Reported timestamps are
+/// counter-derived and unaffected either way.
+fn period_us(rate_hz: u32) -> u64 {
+    let rate = rate_hz.max(1) as u64;
+    (1_000_000 + rate / 2) / rate
 }
 
 /// A [`LoadCell`] paced by a [`Pacer`] instead of by hardware.
@@ -72,6 +168,17 @@ impl<L: LoadCell, P: Pacer> LoadCell for Paced<L, P> {
     async fn read_raw(&mut self) -> Result<i32, Self::Error> {
         self.pacer.wait_next().await;
         self.inner.read_raw().await
+    }
+
+    /// Resynchronise the pacer, then let the inner cell prepare itself.
+    ///
+    /// The pacer stopped being polled when the last run ended, so by now its
+    /// schedule is however stale the gap between runs was long. Resetting it
+    /// here is what stops that gap from being repaid as a burst of samples over
+    /// the first moments of the new run.
+    fn start_run(&mut self) {
+        self.pacer.reset();
+        self.inner.start_run();
     }
 
     fn to_kg(&self, raw: i32) -> f32 {
@@ -129,6 +236,7 @@ mod tests {
     #[derive(Default)]
     struct InstantCell {
         reads: u32,
+        starts: u32,
     }
 
     impl LoadCell for InstantCell {
@@ -137,6 +245,10 @@ mod tests {
         async fn read_raw(&mut self) -> Result<i32, Self::Error> {
             self.reads += 1;
             Ok(self.reads as i32)
+        }
+
+        fn start_run(&mut self) {
+            self.starts += 1;
         }
 
         fn to_kg(&self, raw: i32) -> f32 {
@@ -181,6 +293,7 @@ mod tests {
     struct CountingPacer {
         pending_polls: u32,
         waits: u32,
+        resets: u32,
     }
 
     impl CountingPacer {
@@ -188,6 +301,7 @@ mod tests {
             Self {
                 pending_polls,
                 waits: 0,
+                resets: 0,
             }
         }
     }
@@ -208,6 +322,10 @@ mod tests {
             })
             .await;
             self.waits += 1;
+        }
+
+        fn reset(&mut self) {
+            self.resets += 1;
         }
     }
 
@@ -338,5 +456,90 @@ mod tests {
         assert_eq!(cell.default_calibration_factor(), Ok(()));
         assert!(cell.apply_multi_point_calibration(&[(0.0, 0.0)]));
         assert_eq!(cell.inner().reads, 0);
+    }
+
+    /// Starting a run resynchronises the clock *and* tells the cell, in that
+    /// order of importance: the pacer is the part that carries stale state
+    /// across the gap between runs.
+    #[test]
+    fn starting_a_run_resets_the_pacer_and_the_cell() {
+        let mut cell = Paced::new(InstantCell::default(), CountingPacer::new(1));
+
+        cell.start_run();
+
+        assert_eq!(cell.pacer.resets, 1);
+        assert_eq!(cell.inner().starts, 1);
+    }
+
+    /// On schedule, deadlines advance by exactly one period — so the rate does
+    /// not drift by however long producing each sample took.
+    #[test]
+    fn deadlines_advance_by_exactly_one_period_when_on_time() {
+        let mut schedule = Schedule::new(320, 0);
+        assert_eq!(schedule.period_us(), 3125);
+
+        let mut now = 0;
+        for expected in 1..=10 {
+            let deadline = schedule.next_deadline(now);
+            assert_eq!(deadline, expected * 3125);
+            // The caller sleeps until the deadline, so that is the next `now`.
+            now = deadline;
+        }
+    }
+
+    /// The regression test for the burst.
+    ///
+    /// The measurement loop stops polling the pacer between runs, so by the
+    /// first sample of a new run the schedule is an entire idle period late. It
+    /// must resynchronise, **not** hand back every tick it missed: replaying
+    /// them is what dumped 30 s of synthetic samples into the first second of a
+    /// run, overran the packet queue and started the run's timeline 30 s from
+    /// zero.
+    #[test]
+    fn a_schedule_that_has_fallen_behind_drops_the_missed_ticks() {
+        let mut schedule = Schedule::new(320, 0);
+
+        // 30 s of measurement stopped: 9600 ticks came due, unclaimed.
+        let now = 30_000_000;
+
+        for expected in 1..=5 {
+            let deadline = schedule.next_deadline(now);
+            assert_eq!(
+                deadline,
+                now + expected * 3125,
+                "a deadline that has passed was replayed instead of dropped; the \
+                 next run would open with a burst of back-to-back samples"
+            );
+        }
+    }
+
+    /// Every deadline is strictly in the future, at any rate. This is what makes
+    /// the caller's wait a real suspension point — the invariant the whole
+    /// wrapper exists for.
+    #[test]
+    fn a_deadline_is_always_strictly_in_the_future() {
+        for rate in [40, 80, 90, 250, 320, 1000] {
+            let mut schedule = Schedule::new(rate, 0);
+            for now in [0, 1, 999_999, 5_000_000, 5_000_001] {
+                let deadline = schedule.next_deadline(now);
+                assert!(
+                    deadline > now,
+                    "{rate} Hz produced a deadline of {deadline} us at {now} us, \
+                     which would return without suspending"
+                );
+            }
+        }
+    }
+
+    /// An explicit reset behaves like the implicit one: one period from now,
+    /// with the backlog discarded.
+    #[test]
+    fn reset_discards_accumulated_lateness() {
+        let mut schedule = Schedule::new(80, 0);
+        schedule.next_deadline(0);
+
+        schedule.reset(10_000_000);
+
+        assert_eq!(schedule.next_deadline(10_000_000), 10_012_500);
     }
 }

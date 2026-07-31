@@ -662,13 +662,13 @@ async fn measurement_task(
             decimator.reset();
             measurement_buffer.clear();
 
-            // Restart the synthetic load with the clock that stamps it. Joining a
-            // free-running waveform means a run can open halfway up a plateau,
-            // which looks nothing like a pull and differs every time; starting at
-            // the beginning of the cycle makes every run begin at rest and makes
-            // two runs of the same waveform directly comparable.
-            #[cfg(feature = "test-mode")]
-            load_cell.restart_waveform();
+            // Tell the sensor too, rather than only the resampler. A driver that
+            // keeps a schedule of its own has not been polled since the last run
+            // ended, and the gap must not be repaid as a burst of samples over
+            // the first moments of this one; the mock also restarts its waveform
+            // here, so a run opens at rest instead of halfway up a plateau.
+            // A no-op for the real drivers, which wait on the converter.
+            load_cell.start_run();
             if dropped_packets > 0 {
                 warn!(
                     "Previous run dropped {} packet(s): BLE could not keep up with {} Hz reporting",

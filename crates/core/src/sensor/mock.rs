@@ -122,6 +122,14 @@ impl<S: Storage> LoadCell for MockLoadCell<S> {
         Ok(self.next_raw())
     }
 
+    /// Begin the waveform at the top of its cycle.
+    ///
+    /// Joining a free-running generator means a run can open halfway up a
+    /// plateau — different every time, and nothing like a pull.
+    fn start_run(&mut self) {
+        self.restart();
+    }
+
     fn to_kg(&self, raw: i32) -> f32 {
         self.calibration.to_kg(raw)
     }
