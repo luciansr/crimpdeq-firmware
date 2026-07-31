@@ -125,13 +125,22 @@ mod mock {
 
     /// The waveform the device starts up generating.
     ///
-    /// A slow sine is the most useful default: it is obviously synthetic, it
-    /// exercises the whole dynamic range, and it makes the status LED visibly
-    /// pulse so the board's state is readable with no app attached. Change it
-    /// live with the `0x7F` control-point opcode — see
+    /// A hangboard repeater: `peak = offset + amplitude` = 45 kg over a 10 s
+    /// cycle, which is 0.4 s of pull, a 6.6 s hold with 9 Hz tremor and a fatigue
+    /// sag, a 1 s release, then 2 s of rest — the 7-on/3-off shape the device
+    /// exists to measure.
+    ///
+    /// It replaced a slow sine, which exercised the dynamic range but was a poor
+    /// default for the thing most people do first: open an app and look. A sine
+    /// spends half its time below the tare point, so a freshly booted board plots
+    /// a curve swinging negative, which reads as broken. A repeater rests at zero
+    /// and pulls positive, so the trace looks like what an app is built to show,
+    /// and it exercises the rise rate the peak-RFD path measures.
+    ///
+    /// Change it live with the `0x7F` control-point opcode — see
     /// [`crimpdeq_core::progressor::TestCommand`].
     pub const STARTUP_WAVEFORM: WaveformConfig = WaveformConfig {
-        waveform: crimpdeq_core::sensor::waveform::Waveform::Sine,
+        waveform: crimpdeq_core::sensor::waveform::Waveform::Hangboard,
         amplitude_kg: 20.0,
         offset_kg: 25.0,
         frequency_hz: 1.0,
@@ -187,6 +196,11 @@ mod mock {
         /// Replace the waveform being generated.
         pub fn set_config(&mut self, config: WaveformConfig) {
             self.0.inner_mut().set_config(config);
+        }
+
+        /// Restart the waveform from the beginning of its cycle.
+        pub fn restart_waveform(&mut self) {
+            self.0.inner_mut().restart();
         }
     }
 

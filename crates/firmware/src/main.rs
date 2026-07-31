@@ -586,6 +586,17 @@ async fn measurement_task(
     channels: &'static DataPointChannels,
     mut load_cell: sensor::Sensor<'static>,
 ) {
+    // A real cell boots unloaded, so taring against whatever it reads is right.
+    // The mock boots mid-waveform: its `tare()` averages the live signal, so the
+    // generator's own output becomes the zero point and every reported load is
+    // shifted by whatever the waveform happened to be doing at boot. A sine
+    // zeroed at its 25 kg mean plots half its cycle negative — which is what an
+    // app showed — and a hangboard zeroed on its plateau would be worse still.
+    //
+    // Skipping it makes reported kilograms equal generated kilograms, which is
+    // the whole point of a mock. An explicit tare from the app is untouched and
+    // still behaves like a real cell.
+    #[cfg(not(feature = "test-mode"))]
     if let Err(e) = load_cell.tare().await {
         error!("Initial tare failed: {:?}", defmt::Debug2Format(&e));
     }
@@ -629,6 +640,14 @@ async fn measurement_task(
         if epoch != last_epoch {
             decimator.reset();
             measurement_buffer.clear();
+
+            // Restart the synthetic load with the clock that stamps it. Joining a
+            // free-running waveform means a run can open halfway up a plateau,
+            // which looks nothing like a pull and differs every time; starting at
+            // the beginning of the cycle makes every run begin at rest and makes
+            // two runs of the same waveform directly comparable.
+            #[cfg(feature = "test-mode")]
+            load_cell.restart_waveform();
             if dropped_packets > 0 {
                 warn!(
                     "Previous run dropped {} packet(s): BLE could not keep up with {} Hz reporting",

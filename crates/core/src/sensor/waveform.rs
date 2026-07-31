@@ -100,9 +100,15 @@ pub struct WaveformConfig {
 }
 
 impl Default for WaveformConfig {
+    /// A 45 kg hangboard repeater on a 10 s cycle (`peak = offset + amplitude`).
+    ///
+    /// Matches the firmware's `STARTUP_WAVEFORM`, so "what does a fresh device
+    /// generate" has one answer. A repeater rests at zero and pulls positive,
+    /// which is the shape climbing apps are built to plot; the previous sine
+    /// default spent half its cycle below zero.
     fn default() -> Self {
         Self {
-            waveform: Waveform::Sine,
+            waveform: Waveform::Hangboard,
             amplitude_kg: 20.0,
             offset_kg: 25.0,
             frequency_hz: 1.0,
@@ -485,9 +491,47 @@ mod tests {
         assert!((config.value_at(0.75) + 10.0).abs() < 1e-3);
     }
 
+    /// What a freshly flashed board generates before anyone configures anything.
+    ///
+    /// The regression is a default that plots negative. With the firmware's boot
+    /// tare skipped in test mode, reported kilograms are these kilograms, so an
+    /// app opened against a fresh board must see a plausible pull: resting at
+    /// zero, never below it, and reaching a realistic peak.
+    #[test]
+    fn the_default_waveform_is_a_positive_going_hangboard_rep() {
+        let config = WaveformConfig::default();
+        assert_eq!(config.waveform, Waveform::Hangboard);
+
+        let peak_kg = config.offset_kg + config.amplitude_kg;
+        let mut low = f32::MAX;
+        let mut high = f32::MIN;
+        // Two full cycles, so the rest phase and the wrap are both covered.
+        let steps = 20_000;
+        for i in 0..steps {
+            let t = 2.0 * config.period_s * i as f32 / steps as f32;
+            let value = config.value_at(t);
+            low = low.min(value);
+            high = high.max(value);
+        }
+
+        assert!(
+            low >= -0.01,
+            "a fresh board must not generate negative load; dipped to {low:.2} kg"
+        );
+        assert!(
+            low < 1.0,
+            "the cycle must return to rest; floor was {low:.2} kg"
+        );
+        assert!(
+            (0.9 * peak_kg..=1.05 * peak_kg).contains(&high),
+            "peaked at {high:.1} kg against a configured peak of {peak_kg:.1} kg"
+        );
+    }
+
     #[test]
     fn sine_stays_within_its_envelope() {
         let config = WaveformConfig {
+            waveform: Waveform::Sine,
             offset_kg: 25.0,
             amplitude_kg: 20.0,
             frequency_hz: 3.0,

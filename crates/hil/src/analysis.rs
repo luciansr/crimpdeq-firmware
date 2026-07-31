@@ -44,6 +44,14 @@ pub struct Analysis {
     /// Steps larger than 1.5x the nominal period — dropped packets.
     pub gaps: usize,
     pub malformed: usize,
+    /// The first timestamp of the run, in microseconds.
+    ///
+    /// Every other timing figure here measures *spacing*, which is blind to the
+    /// origin: a run whose stamps begin at 250 s is perfectly spaced, perfectly
+    /// monotonic and perfectly jitter-free. The API says microseconds since the
+    /// measurement started, so the origin is part of the contract and needs its
+    /// own number.
+    pub first_timestamp_us: u32,
     pub load_min_kg: f32,
     pub load_max_kg: f32,
     pub load_mean_kg: f64,
@@ -67,6 +75,7 @@ pub fn analyse(capture: &Capture, report_rate_hz: u32) -> Analysis {
         duplicates: 0,
         gaps: 0,
         malformed: capture.malformed.len(),
+        first_timestamp_us: samples.first().map(|s| s.timestamp_us).unwrap_or(0),
         load_min_kg: f32::NAN,
         load_max_kg: f32::NAN,
         load_mean_kg: 0.0,

@@ -176,6 +176,28 @@ half a report period versus a start-of-window convention.
 At ratio 1 — which is every default build — this is the only visible change, and
 it is half a sample period.
 
+### 8. A run's timestamps do not start at zero — *open defect*
+
+The API says timestamps are "microseconds since the measurement was started".
+They are not. A controlled run — stop, wait 300 ms, start, keep the very first
+packet — reports a first timestamp of **6 756 250 µs** where the contract says
+6250 µs (the centre of the first averaging window at 80 Hz). That is output index
+540: the resampler's counter is free-running across runs rather than restarting.
+
+The consequence for an app is that a run is plotted at an arbitrary offset along
+the time axis. Spacing, monotonicity and jitter are all unaffected and remain
+exact, which is precisely why this survived: **every existing timing test measures
+spacing, and spacing is blind to the origin.** A run beginning at 250 s is
+perfectly spaced, perfectly monotonic and perfectly jitter-free.
+
+`a_run_starts_its_clock_from_zero` in `crates/hil` now asserts the origin and
+**currently fails**, deliberately — it is a red test for red behaviour, not a
+flake. The cause is not yet identified: `0x65` does reach
+`DeviceState::start_measurement`, which does bump `measurement_epoch`, and the
+measurement loop does call `Decimator::reset()` when it observes a change, so
+something between those three is not doing what it reads as doing. Not yet
+bisected.
+
 ## Not audited
 
 The Nordic DFU service the real Progressor exposes for firmware updates is not

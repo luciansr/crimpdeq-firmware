@@ -172,6 +172,46 @@ fn there_is_no_timestamp_jitter() {
     );
 }
 
+/// A run's timestamps must start at zero, not wherever a free-running counter
+/// happened to be.
+///
+/// The API says "microseconds since the measurement was started", and an app
+/// plotting against absolute time will place the whole run wherever the first
+/// stamp lands. Every other timing assertion here measures *spacing*, which
+/// cannot see this: a run beginning at 250 s is perfectly spaced, monotonic and
+/// jitter-free, and passes all of them.
+///
+/// The first stamp marks the centre of the first averaging window, so the
+/// correct value is half a report period, not zero.
+#[test]
+#[ignore = "requires a connected board"]
+fn a_run_starts_its_clock_from_zero() {
+    let config = session().config;
+
+    // Self-contained on purpose. The shared session's capture discards a settle
+    // window before it starts collecting, so its first timestamp says nothing
+    // about where the device's clock began. This run stops any measurement in
+    // flight, starts a fresh one, and keeps the very first packet.
+    let capture = with_device(|device| {
+        Box::pin(async move {
+            device.command(proto::CMD_STOP_MEASUREMENT).await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            device.record(2.0, Duration::ZERO).await
+        })
+    });
+
+    let analysis = analyse(&capture, config.report_hz);
+    let half_period_us = config.period_us() / 2.0;
+    let first = analysis.first_timestamp_us as f64;
+
+    assert!(
+        (first - half_period_us).abs() < 1.0,
+        "the run's first timestamp was {first:.0} us; expected {half_period_us:.0} us, \
+         the centre of the first averaging window. A larger value means the resampler \
+         was not restarted on StartMeasurement and the counter is still free-running"
+    );
+}
+
 #[test]
 #[ignore = "requires a connected board"]
 fn timestamps_are_strictly_monotonic() {

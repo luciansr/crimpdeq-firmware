@@ -288,7 +288,30 @@ a parallel one.
 | Table | 6 | Linear replay of an embedded `(ms, kg)` curve |
 | Critical force | 7 | 7 s pull / 3 s rest × 24 reps, peak force decaying to 60% |
 
-Defaults: sine, `offset` 25 kg, `amplitude` 20 kg (so 5–45 kg), 1 Hz, noise ±0.05 kg.
+Defaults: **hangboard**, `offset` 25 kg + `amplitude` 20 kg (so a 45 kg peak),
+`period` 10 s, noise ±0.05 kg — a 7-on/3-off repeater.
+
+It was a sine, which exercised the dynamic range but was a poor thing to meet
+first: a sine spends half its cycle below its own mean, and the firmware's boot
+tare zeroed against that mean, so a freshly flashed board plotted a curve
+swinging to −30 kg. Apps read that as broken. A repeater rests at zero and pulls
+positive, which is the shape climbing apps are built to draw, and it exercises
+the rise rate the peak-RFD path measures.
+
+Two supporting changes, both `test-mode` only:
+
+- **No boot tare.** A real cell boots unloaded, so taring against it is correct.
+  The mock boots mid-waveform, so its `tare()` adopts the generator's own output
+  as zero and shifts every reported load by whatever the waveform happened to be
+  doing. Skipping it makes reported kilograms equal generated kilograms, which is
+  the point of a mock. An explicit tare from an app is untouched.
+- **The waveform restarts on `StartMeasurement`.** Joining a free-running
+  generator means a run can open halfway up a plateau — different every time, and
+  nothing like a pull. Starting from the top of the cycle makes runs begin at rest
+  and makes two runs of the same waveform comparable.
+
+Measured on hardware after the change: **−0.05 … 46.73 kg** (the floor is noise,
+the peak is 45 kg plus tremor), against **−30 … +3 kg** before.
 
 **Critical force** is the protocol test: each rep rises in ~0.4 s (≈170 kg/s peak
 RFD, in the range a real maximal pull produces), holds for 7 s with tremor, releases,
