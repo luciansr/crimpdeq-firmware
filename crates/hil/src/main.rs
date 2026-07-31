@@ -38,6 +38,8 @@ COMMANDS:
 
 MEASURE OPTIONS:
     --seconds N             recording length (default 10)
+    --settle-ms N           discard notifications for N ms after the start
+                            (default 400; pass 0 to see the run's origin)
     --frequency HZ          tone to look for in the result
 
 WAVEFORM OPTIONS:
@@ -58,6 +60,7 @@ struct Args {
     scan_timeout: Duration,
     command: String,
     seconds: f64,
+    settle: Duration,
     shape: Option<Waveform>,
     amplitude: Option<f32>,
     offset: Option<f32>,
@@ -72,6 +75,10 @@ fn parse_args() -> Result<Args> {
         scan_timeout: Duration::from_secs(6),
         command: String::new(),
         seconds: 10.0,
+        // Drops whatever `btleplug` buffered before the run, at the cost of
+        // hiding the run's own opening. Pass `--settle-ms 0` to see where a
+        // run's clock actually starts.
+        settle: Duration::from_millis(400),
         shape: None,
         amplitude: None,
         offset: None,
@@ -94,6 +101,7 @@ fn parse_args() -> Result<Args> {
             "--address" => args.address = Some(value()?),
             "--scan-timeout" => args.scan_timeout = Duration::from_secs_f64(value()?.parse()?),
             "--seconds" => args.seconds = value()?.parse()?,
+            "--settle-ms" => args.settle = Duration::from_millis(value()?.parse()?),
             "--amplitude" => args.amplitude = Some(value()?.parse()?),
             "--offset" => args.offset = Some(value()?.parse()?),
             "--frequency" => args.frequency = Some(value()?.parse()?),
@@ -223,9 +231,7 @@ async fn measure(args: &Args) -> Result<()> {
     let report_rate = reported.map(|config| config.report_rate_hz).unwrap_or(80);
 
     println!("Recording {}s ...", args.seconds);
-    let capture = device
-        .record(args.seconds, Duration::from_millis(400))
-        .await?;
+    let capture = device.record(args.seconds, args.settle).await?;
     device.disconnect().await;
 
     let analysis = analyse(&capture, report_rate);
@@ -243,6 +249,24 @@ async fn measure(args: &Args) -> Result<()> {
         report_rate,
         100.0 * (analysis.observed_rate_hz - report_rate as f64) / report_rate as f64
     );
+    // The origin, not just the spacing. Spacing is blind to where a run's clock
+    // started, which is how a run beginning seconds from zero passed every
+    // timing assertion here for so long.
+    // Only meaningful with no settle: the settle window deliberately discards
+    // the opening of the run, so the reported origin would just be the settle.
+    let half_period_us = 500_000.0 / report_rate as f64;
+    if args.settle.is_zero() {
+        println!(
+            "  first timestamp      {} us  (expected {:.0} us, the centre of the first window)",
+            analysis.first_timestamp_us, half_period_us
+        );
+    } else {
+        println!(
+            "  first timestamp      {} us  (after a {} ms settle, so not the run's origin)",
+            analysis.first_timestamp_us,
+            args.settle.as_millis()
+        );
+    }
     println!(
         "  timestamp spacing    {:.1} us mean, {}..{} us range",
         analysis.mean_spacing_us, analysis.min_spacing_us, analysis.max_spacing_us

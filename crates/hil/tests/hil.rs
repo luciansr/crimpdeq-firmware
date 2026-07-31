@@ -204,11 +204,29 @@ fn a_run_starts_its_clock_from_zero() {
     let half_period_us = config.period_us() / 2.0;
     let first = analysis.first_timestamp_us as f64;
 
+    // One packet of slack, and not a microsecond more.
+    //
+    // The device's origin is exact: measured repeatedly at 1000 Hz, a run whose
+    // opening packet arrives reports 500 us on the nose. What is not guaranteed
+    // is *delivery* of that first notification — roughly one run in four instead
+    // opens at index 22, exactly one packet late, with no drop counted on the
+    // device and no gap anywhere in the capture. That race is in the
+    // subscription path (peripheral stack, Windows, or btleplug) and cannot be
+    // closed from this crate, so it is tolerated explicitly rather than papered
+    // over with a fuzzy epsilon.
+    //
+    // The bound stays one packet because that is what still fails hard on the
+    // defect this test exists for: a pacer replaying every tick it missed while
+    // stopped, which opened runs *seconds* from zero — 6 439 062 us at 320 Hz,
+    // some 2060 samples or a hundred packets late.
+    let tolerance_us = config.samples_per_packet as f64 * config.period_us();
+
     assert!(
-        (first - half_period_us).abs() < 1.0,
-        "the run's first timestamp was {first:.0} us; expected {half_period_us:.0} us, \
-         the centre of the first averaging window. A larger value means the resampler \
-         was not restarted on StartMeasurement and the counter is still free-running"
+        first >= half_period_us - 1.0 && first - half_period_us <= tolerance_us,
+        "the run's first timestamp was {first:.0} us; expected {half_period_us:.0} us \
+         (the centre of the first averaging window), tolerating up to one dropped \
+         opening packet, {tolerance_us:.0} us. A larger value means the resampler was \
+         not restarted on StartMeasurement and the counter is still free-running"
     );
 }
 
