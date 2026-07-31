@@ -35,6 +35,7 @@ use crate::{
         DeviceState,
         MAX_CALIBRATION_POINTS,
         MeasurementTaskStatus,
+        RfdMode,
         SleepReason,
         SleepState,
         WeightMeasurementBatch,
@@ -80,6 +81,10 @@ static DEVICE_STATE: Mutex<RefCell<DeviceState>> = Mutex::new(RefCell::new(Devic
     ble_connected: false,
     sleep_state: SleepState::Awake,
     latest_load_kg: 0.0,
+    rfd_mode: None,
+    rfd_epoch: 0,
+    // Replaced at boot with the real identity; see `device_id` in `main`.
+    device_id: crimpdeq_core::progressor::PLACEHOLDER_DEVICE_ID,
     #[cfg(feature = "test-mode")]
     pending_test_command: None,
 }));
@@ -242,16 +247,39 @@ async fn main(spawner: Spawner) -> ! {
         adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(analog_pin, Attenuation::_11dB);
     let battery_adc = Adc::new(peripherals.ADC1, adc_config).into_async();
 
-    // Use the last 6 bytes of the DEVICE_NAME for the address
-    let device_name = env!("DEVICE_NAME");
-    let name_bytes = device_name.as_bytes();
-    let mut address_seed = [0u8; 6];
-    let seed_len = address_seed.len();
-    if name_bytes.len() >= seed_len {
-        address_seed.copy_from_slice(&name_bytes[name_bytes.len() - seed_len..]);
-    } else {
-        address_seed[..name_bytes.len()].copy_from_slice(name_bytes);
-    }
+    // Resolve this device's identity once, and derive everything from it.
+    //
+    // `DEVICE_ID` is a build variable that ships as a placeholder — twelve
+    // identical nibbles, the same on every unconfigured board. When it is left
+    // at that (or is malformed) the chip's own eFuse MAC is used instead, which
+    // is unique per board and is what a real product would use as its serial.
+    //
+    // The advertised name is then formatted from the same value, so the name and
+    // the ID a client reads back describe the same device. They disagreed before:
+    // the name said 7125 while the ID said AAAAAAAAAAAA, which is exactly the
+    // kind of inconsistency an app can reject a device over.
+    let device_id = crimpdeq_core::progressor::parse_device_id(env!("DEVICE_ID"))
+        .filter(|id| !crimpdeq_core::progressor::is_placeholder_device_id(id))
+        .unwrap_or_else(|| {
+            let mac = esp_hal::efuse::base_mac_address();
+            let mut id = [0u8; crimpdeq_core::progressor::DEVICE_ID_SIZE];
+            id.copy_from_slice(mac.as_bytes());
+            id
+        });
+    critical_section::with(|cs| {
+        DEVICE_STATE.borrow_ref_mut(cs).device_id = device_id;
+    });
+
+    let name_buffer = mk_static!(
+        [u8; crimpdeq_core::progressor::DEVICE_NAME_SIZE],
+        [0u8; crimpdeq_core::progressor::DEVICE_NAME_SIZE]
+    );
+    let device_name = crimpdeq_core::progressor::format_device_name(&device_id, name_buffer);
+    info!("Device: {} (id {:02x})", device_name, device_id);
+
+    // The BLE address is the device ID, marked static-random as the spec requires
+    // (the two most significant bits of the most significant byte both set).
+    let mut address_seed = device_id;
     address_seed[5] |= 0xC0;
     let address: Address = Address::random(address_seed);
     let mut resources: HostResources<
@@ -284,7 +312,7 @@ async fn main(spawner: Spawner) -> ! {
 
     // Spawn tasks
     spawner.spawn(measurement_task(channels, load_cell).unwrap());
-    spawner.spawn(battery_voltage_task(battery_adc, battery_pin).unwrap());
+    spawner.spawn(battery_voltage_task(battery_adc, battery_pin, channels).unwrap());
     spawner.spawn(deep_sleep_task(rtc).unwrap());
 
     // The status LED is optional; a failure to claim RMT must not stop the
@@ -478,7 +506,10 @@ async fn battery_voltage_task(
         peripherals::ADC1<'static>,
         AdcCalCurve<peripherals::ADC1<'static>>,
     >,
+    channels: &'static DataPointChannels,
 ) {
+    let mut low_battery = crimpdeq_core::battery::LowBatteryMonitor::new();
+
     loop {
         // Read the battery voltage 20 times and average the results
         let mut adc_voltage_mv: u32 = 0;
@@ -498,6 +529,29 @@ async fn battery_voltage_task(
             let mut state = DEVICE_STATE.borrow_ref_mut(cs);
             state.battery_voltage = battery_voltage_mv;
         });
+
+        // The API says an empty battery produces response 0x04 and then the
+        // device powers off. Warning first is the point: an app that only ever
+        // sees the device vanish cannot tell a flat pack from a fault. The
+        // notification goes out on the lossless control queue, and the shutdown
+        // is requested afterwards so it has a chance to leave.
+        if low_battery.update(battery_voltage_mv) {
+            error!(
+                "Battery empty at {} mV; warning and shutting down",
+                battery_voltage_mv
+            );
+            DataPoint::from_response(Response::LowPowerWarning)
+                .send(channels)
+                .await;
+            // Let the notification task drain before the device sleeps.
+            Timer::after(Duration::from_millis(500)).await;
+            critical_section::with(|cs| {
+                DEVICE_STATE
+                    .borrow_ref_mut(cs)
+                    .request_sleep(SleepReason::ShutdownCommand);
+            });
+        }
+
         Timer::after(Duration::from_secs(45)).await;
     }
 }
@@ -518,20 +572,32 @@ async fn measurement_task(
     // two rates can differ.
     let mut decimator = Decimator::new(ADC_RATE_HZ, REPORT_RATE_HZ);
     let mut last_epoch = 0u32;
+    // Peak rate of force development, fed from the same reported samples rather
+    // than from a second acquisition path.
+    let mut rfd = crimpdeq_core::rfd::PeakTracker::new();
+    let mut last_rfd_epoch = 0u32;
     // Packets discarded because BLE could not keep up. Reported rather than
     // hidden: a gap in the timestamps is the client's only other clue.
     let mut dropped_packets = 0u32;
 
     loop {
         // Get current device state
-        let (sleep_state, status, epoch) = critical_section::with(|cs| {
+        let (sleep_state, status, epoch, rfd_mode, rfd_epoch) = critical_section::with(|cs| {
             let state = DEVICE_STATE.borrow_ref(cs);
             (
                 state.sleep_state,
                 state.measurement_status,
                 state.measurement_epoch,
+                state.rfd_mode,
+                state.rfd_epoch,
             )
         });
+
+        // A fresh peak-RFD request discards whatever the previous one saw.
+        if rfd_epoch != last_rfd_epoch {
+            rfd.reset();
+            last_rfd_epoch = rfd_epoch;
+        }
 
         // A new measurement run restarts the resampler, so reported timestamps
         // always begin at the centre of the first output window.
@@ -634,6 +700,40 @@ async fn measurement_task(
                 critical_section::with(|cs| {
                     DEVICE_STATE.borrow_ref_mut(cs).latest_load_kg = weight;
                 });
+
+                // Peak RFD rides along: the samples are already here, so it
+                // costs one pass rather than a second acquisition mode.
+                if let Some(mode) = rfd_mode {
+                    rfd.push(weight, output.timestamp_us);
+                    if rfd.is_complete(output.timestamp_us) {
+                        let peak = rfd.peak().unwrap_or(crimpdeq_core::rfd::RfdPeak {
+                            kg_per_second: 0.0,
+                            timestamp_us: output.timestamp_us,
+                        });
+                        info!(
+                            "Peak RFD: {} kg/s at {} us",
+                            peak.kg_per_second, peak.timestamp_us
+                        );
+                        let response = match mode {
+                            RfdMode::Single => {
+                                Response::RfdPeak(peak.kg_per_second, peak.timestamp_us)
+                            }
+                            RfdMode::Series => {
+                                Response::RfdPeakSeries(peak.kg_per_second, peak.timestamp_us)
+                            }
+                        };
+                        DataPoint::from_response(response).send(channels).await;
+
+                        rfd.reset();
+                        if mode == RfdMode::Single {
+                            // One peak, then done — a series keeps going until
+                            // the client stops measuring.
+                            critical_section::with(|cs| {
+                                DEVICE_STATE.borrow_ref_mut(cs).stop_rfd();
+                            });
+                        }
+                    }
+                }
 
                 measurement_buffer.push((weight, output.timestamp_us));
                 if measurement_buffer.is_full() {

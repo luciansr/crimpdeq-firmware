@@ -229,9 +229,18 @@ fn chirp_value(config: &WaveformConfig, t: f32) -> f32 {
 /// slow tremor, a raised-cosine release, then rest before the next rep.
 fn hangboard_value(config: &WaveformConfig, t: f32) -> f32 {
     /// Fraction of the cycle spent pulling on.
-    const RISE: f32 = 0.12;
+    ///
+    /// 0.4 s of a 10 s cycle. A raised cosine from zero to `peak` over `T` peaks
+    /// at `peak x pi / (2T)`, so a 45 kg rep develops force at ~177 kg/s — the
+    /// range a real committed pull produces, and the same edge the critical-force
+    /// waveform uses. It was 0.12 (1.2 s, ~59 kg/s), which is slower than anyone
+    /// actually pulls and made the shape useless for exercising RFD.
+    const RISE: f32 = 0.04;
     /// Fraction of the cycle spent holding.
-    const PLATEAU: f32 = 0.58;
+    ///
+    /// Absorbs the time freed from the rise, so the release and rest phases keep
+    /// the positions in the cycle they always had.
+    const PLATEAU: f32 = 0.66;
     /// Fraction of the cycle spent releasing.
     const RELEASE: f32 = 0.10;
     /// Tremor depth, as a fraction of the plateau load.
@@ -575,6 +584,38 @@ mod tests {
         );
         // Released by the end of the release window.
         assert!(config.value_at(8.1) < 1.0);
+    }
+
+    /// The rise has to be fast enough to be worth measuring.
+    ///
+    /// Peak rate of force development is the metric a hangboard rep exists to
+    /// exercise, and a rise slower than a real pull makes the waveform useless
+    /// for testing it. Bounded above as well as below: a rise so fast it is
+    /// effectively a step would be just as unphysical.
+    #[test]
+    fn hangboard_rise_develops_force_at_a_realistic_rate() {
+        let config = WaveformConfig {
+            waveform: Waveform::Hangboard,
+            offset_kg: 0.0,
+            amplitude_kg: 45.0,
+            period_s: 10.0,
+            noise_kg: 0.0,
+            ..WaveformConfig::default()
+        };
+
+        let step = 0.001;
+        let mut peak_rfd: f32 = 0.0;
+        let mut t = 0.0;
+        while t < 1.0 {
+            let slope = (config.value_at(t + step) - config.value_at(t)) / step;
+            peak_rfd = peak_rfd.max(slope);
+            t += step;
+        }
+
+        assert!(
+            (100.0..=300.0).contains(&peak_rfd),
+            "peak RFD was {peak_rfd:.0} kg/s; a real committed pull is 100-300"
+        );
     }
 
     #[test]

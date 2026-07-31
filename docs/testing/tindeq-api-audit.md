@@ -23,15 +23,22 @@ Tindeq's reference Python client. Sources:
 
 ## Deviations
 
-### 1. Low-power warning is never sent — *gap*
+### 1. Low-power warning — *implemented*
 
 The spec says the Progressor emits response `0x04` and then powers itself off
-when the battery is empty. `Response::LowPowerWarning` is defined and encodes
-correctly, but **no firmware path ever emits it**. A dying battery produces no
-warning; the device simply stops.
+when the battery is empty. It was defined but never emitted, so a dying battery
+produced no warning and the device simply stopped.
 
-This predates the current work — the variant was already unused. Worth wiring to
-the battery task, which already reads the voltage.
+The battery task now warns below **3300 mV** and requests shutdown half a second
+later, giving the notification time to leave. `crimpdeq_core::battery::LowBatteryMonitor`
+holds the decision, host-tested:
+
+- **Once per discharge.** The pack has to recover 150 mV past the threshold — a
+  charge, in practice — before another warning can fire. Without that, a pack
+  sagging under the radio's transmit bursts and springing back between them warns
+  on every cycle, which an app would show constantly.
+- **Never below 2000 mV.** An unpopulated divider floats near zero, which is most
+  bench boards. Warning there would make the feature noise.
 
 ### 2. Idle timeout is 4 minutes, not 10 — *behavioural*
 
@@ -64,23 +71,45 @@ battery in the background will let the device sleep after 4 minutes. Deliberate 
 otherwise background polling would keep it awake forever — but an app relying on
 battery polls as a keep-alive will be surprised.
 
-### 4. Five commands are accepted and silently do nothing — *compatibility risk*
+### 4. Peak RFD — *implemented, with an inferred payload*
 
-`0x67` start peak RFD, `0x68` peak RFD series, `0x6A` save calibration, `0x6C` get
-error information, `0x6D` clear error information are decoded, acknowledged at the
-ATT layer, and then discarded with no response.
+`0x67` and `0x68` were decoded, acknowledged at the ATT layer, then discarded. An
+app that sent `0x67` and waited for a `0x02` notification waited forever, with no
+error to show the user — the most likely source of an app appearing to hang.
 
-This is the most likely source of an app appearing to hang: an app that sends
-`0x67` and waits for a `0x02` RFD notification waits forever, with no error to
-show the user. Rejecting them outright would at least be a visible failure, but
-the ATT layer has no natural "unsupported command" reply here and the API defines
-no error response, so silence is arguably the best of bad options. Worth knowing
-when a phone app stalls.
+Both now measure. `crimpdeq_core::rfd::PeakTracker` rides on the ordinary
+measurement path, differencing each reported sample against the oldest one inside
+a ~20 ms window; `0x67` reports one peak and stops, `0x68` reports one per
+attempt until measurement is stopped.
+
+**The payload is an inference, and this matters.** The published API names the
+commands and the response codes but does not document what `0x02` and `0x03`
+carry, and there is no real Progressor here to compare against. The firmware sends
+`f32` kilograms per second plus `u32` microseconds — the same `(value, when)`
+shape every other measurement in the protocol uses — but an app written against a
+real device may parse it differently. Answering in a plausible layout can be
+misread; answering nothing at all can only hang, which is why this is still an
+improvement.
+
+Two details worth knowing, because both were bugs before they were tests: a fast
+*release* is a steep negative slope and must not count as force development, and
+a fixed ~20 ms baseline is essential — differencing adjacent samples at 1000 Hz
+turns a fraction of a kilogram of ADC noise into thousands of kg/s.
+
+### 4b. Three commands are still accepted and do nothing — *low risk*
+
+`0x6A` save calibration, `0x6C` get error information and `0x6D` clear error
+information remain no-ops. `0x6A` is genuinely redundant here — calibration points
+are persisted when they are applied — and there is no error store for the other
+two to read or clear. Neither is likely to hang an app the way `0x67` did, because
+neither has a response an app would block on.
 
 ### 5. Crimpdeq extensions beyond the published API — *additive*
 
 | Code | Direction | Purpose |
 | ---- | --------- | ------- |
+| `0x02` | response | Peak RFD (`f32` kg/s, `u32` µs) — payload inferred, see §4 |
+| `0x03` | response | Peak RFD series entry — payload inferred, see §4 |
 | `0x72` | command | Get calibration factor and points |
 | `0x74` | command | Restore default calibration |
 | `0x05` | response | Calibration factor (`f32`) |
@@ -88,16 +117,30 @@ when a phone app stalls.
 | `0x7F` | command | Test-mode configuration — **test-mode builds only** |
 | `0x7F` | response | Test-mode configuration report |
 
-The real Progressor defines response codes `0x00`–`0x04` only, so `0x05`, `0x06`
-and `0x7F` are inventions. They sit above the published range, so they cannot
+`0x02` and `0x03` are published codes whose payloads are not; the rest below are
+Crimpdeq's own. The real Progressor defines response codes `0x00`–`0x04` only, so
+`0x05`, `0x06` and `0x7F` are inventions. They sit above the published range, so they cannot
 collide with a command a real device would understand. `0x7F` does not exist at
 all unless the `test-mode` feature is on.
 
-### 6. Progressor ID byte order is unverified — *unknown*
+### 6. Device identity is derived from the chip — *changed*
 
-The firmware reverses the six ID bytes before sending. Whether that matches a real
-Progressor cannot be confirmed without one to compare against. No app is known to
-depend on it.
+`DEVICE_ID` shipped as `AAAAAAAAAAAA`: twelve identical nibbles, the same on every
+unconfigured board, and not a serial anyone could have been issued. Worse, it
+contradicted the advertised name — `Progressor_7125` alongside an all-A ID — so a
+client cross-checking the two saw an inconsistent device. That is the most likely
+reason a phone app rejects one.
+
+The firmware now falls back to the chip's own eFuse MAC whenever `DEVICE_ID` is
+left at the placeholder or is malformed, and formats the advertised name from the
+same value. Name, ID and BLE address are three views of one identity, unique per
+board, and cannot drift apart.
+
+If an app validates serials against a vendor's own database, no locally-chosen ID
+will satisfy it — that is a question for the vendor, not a firmware bug.
+
+The six ID bytes are still sent least-significant-first. Whether that matches a
+real Progressor cannot be confirmed without one to compare against.
 
 ### 7. Timestamps mark the centre of the averaging window — *new, documented*
 

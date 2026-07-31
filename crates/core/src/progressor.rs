@@ -22,6 +22,76 @@ pub const HEADER_SIZE: usize = 2;
 /// Size in bytes of one little-endian `f32` or `u32` field.
 const FIELD_SIZE: usize = 4;
 
+/// The placeholder device ID that ships in `crates/firmware/.cargo/config.toml`.
+///
+/// Twelve identical nibbles: not a serial anyone could have been issued, and a
+/// value every unconfigured board would share. A client that expects devices to
+/// be distinguishable sees them all as the same one.
+pub const PLACEHOLDER_DEVICE_ID: [u8; DEVICE_ID_SIZE] = [0xAA; DEVICE_ID_SIZE];
+
+/// Advertised-name prefix. Kept for Tindeq-app compatibility.
+pub const DEVICE_NAME_PREFIX: &str = "Progressor_";
+/// Digits of serial in the advertised name, matching a real Progressor.
+const DEVICE_NAME_DIGITS: usize = 4;
+/// Bytes needed to hold a formatted advertised name.
+pub const DEVICE_NAME_SIZE: usize = DEVICE_NAME_PREFIX.len() + DEVICE_NAME_DIGITS;
+
+/// Whether an ID is the unconfigured placeholder rather than a real serial.
+pub fn is_placeholder_device_id(id: &[u8; DEVICE_ID_SIZE]) -> bool {
+    id == &PLACEHOLDER_DEVICE_ID || id.iter().all(|&byte| byte == 0)
+}
+
+/// Parse a device ID from a hex string, e.g. `"AABBCCDDEEFF"`.
+///
+/// Returns `None` unless the string is exactly [`DEVICE_ID_SIZE`] bytes of valid
+/// hex. The previous parser filled what it could and left the rest zeroed, so a
+/// typo silently produced a different device rather than an error.
+pub fn parse_device_id(hex: &str) -> Option<[u8; DEVICE_ID_SIZE]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != DEVICE_ID_SIZE * 2 {
+        return None;
+    }
+    let mut id = [0u8; DEVICE_ID_SIZE];
+    for (index, byte) in id.iter_mut().enumerate() {
+        let pair = hex.get(index * 2..index * 2 + 2)?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(id)
+}
+
+/// The four-digit serial shown in the advertised name, derived from the ID.
+///
+/// A real Progressor advertises `Progressor_<serial>`, so the name and the ID
+/// describe the same device. Taking the low two bytes means the name changes
+/// whenever the ID does, which is what makes them consistent by construction
+/// rather than by someone remembering to update both.
+pub fn device_name_suffix(id: &[u8; DEVICE_ID_SIZE]) -> u16 {
+    let low = u16::from_be_bytes([id[DEVICE_ID_SIZE - 2], id[DEVICE_ID_SIZE - 1]]);
+    low % 10_000
+}
+
+/// Format the advertised name for an ID into `buffer`.
+///
+/// `no_std` has no `format!`, and the advertising payload needs a `&str`, so the
+/// caller owns the storage and the name borrows it. The firmware allocates the
+/// buffer statically, which is what makes the result live long enough to
+/// advertise.
+pub fn format_device_name<'a>(
+    id: &[u8; DEVICE_ID_SIZE],
+    buffer: &'a mut [u8; DEVICE_NAME_SIZE],
+) -> &'a str {
+    let prefix = DEVICE_NAME_PREFIX.as_bytes();
+    buffer[..prefix.len()].copy_from_slice(prefix);
+
+    let mut suffix = device_name_suffix(id);
+    for offset in (0..DEVICE_NAME_DIGITS).rev() {
+        buffer[prefix.len() + offset] = b'0' + (suffix % 10) as u8;
+        suffix /= 10;
+    }
+    // Only ASCII was written: a fixed prefix plus decimal digits.
+    core::str::from_utf8(buffer).unwrap_or(DEVICE_NAME_PREFIX)
+}
+
 /// Commands the client can write to the Control Point characteristic.
 ///
 /// Values 0x64–0x70 are the published Tindeq set; the rest are Crimpdeq
@@ -35,9 +105,9 @@ pub enum ControlOpCode {
     StartMeasurement = 0x65,
     /// Stop weight measurement (do this before sampling the battery).
     StopMeasurement = 0x66,
-    /// Start peak RFD measurement. Not implemented.
+    /// Start a peak RFD measurement; answered by response `0x02`.
     StartPeakRfdMeasurement = 0x67,
-    /// Start a peak RFD measurement series. Not implemented.
+    /// Start a peak RFD measurement series; answered by response `0x03` per rep.
     StartPeakRfdMeasurementSeries = 0x68,
     /// Add a calibration point at a known weight (`f32` kg at bytes 1..5).
     AddCalibrationPoint = 0x69,
@@ -136,10 +206,15 @@ pub enum Response<'a> {
     AppVersion(&'a [u8]),
     /// The Progressor ID.
     ProgressorId([u8; DEVICE_ID_SIZE]),
-    /// Peak RFD result. Not implemented.
-    RfdPeak,
-    /// Peak RFD series result. Not implemented.
-    RfdPeakSeries,
+    /// Peak rate of force development: `(kg/s, microseconds)`.
+    ///
+    /// The published API names response `0x02` but not its payload, and there is
+    /// no real Progressor here to compare against. This carries the same
+    /// `(value, when)` shape every other measurement uses; see [`crate::rfd`] for
+    /// why answering in a plausible layout still beats silence.
+    RfdPeak(f32, u32),
+    /// One peak in a series: `(kg/s, microseconds)`. Payload inferred, as above.
+    RfdPeakSeries(f32, u32),
     /// The synthetic load cell's current configuration. Test-mode builds only.
     #[cfg(feature = "test-mode")]
     TestModeConfig(TestModeReport),
@@ -156,8 +231,8 @@ impl Response<'_> {
             | Response::AppVersion(..)
             | Response::ProgressorId(..) => 0x00,
             Response::WeightMeasurement(..) => 0x01,
-            Response::RfdPeak => 0x02,
-            Response::RfdPeakSeries => 0x03,
+            Response::RfdPeak(..) => 0x02,
+            Response::RfdPeakSeries(..) => 0x03,
             Response::LowPowerWarning => 0x04,
             Response::CalibrationFactor(..) => 0x05,
             Response::CalibrationPoint(..) => 0x06,
@@ -185,7 +260,12 @@ impl Response<'_> {
                 writer.f32(*raw);
                 writer.f32(*weight);
             }
-            Response::LowPowerWarning | Response::RfdPeak | Response::RfdPeakSeries => {}
+            Response::LowPowerWarning => {}
+            Response::RfdPeak(kg_per_second, timestamp_us)
+            | Response::RfdPeakSeries(kg_per_second, timestamp_us) => {
+                writer.f32(*kg_per_second);
+                writer.u32(*timestamp_us);
+            }
             Response::AppVersion(version) => writer.bytes(version),
             Response::ProgressorId(id) => {
                 // The ID goes out least-significant byte first.
@@ -540,6 +620,71 @@ mod tests {
     }
 
     #[test]
+    /// The shipped placeholder has to be recognisable, because it is what the
+    /// firmware falls back off of when deriving an ID from the chip.
+    #[test]
+    fn the_placeholder_id_is_detected() {
+        assert!(is_placeholder_device_id(&PLACEHOLDER_DEVICE_ID));
+        assert!(is_placeholder_device_id(&[0; DEVICE_ID_SIZE]));
+        assert!(!is_placeholder_device_id(&[
+            0xE4, 0xB0, 0x63, 0x00, 0x1B, 0xD5
+        ]));
+    }
+
+    /// The old parser filled what it could and left the rest zeroed, so a typo
+    /// silently produced a *different* device instead of an error.
+    #[test]
+    fn parsing_a_device_id_rejects_anything_malformed() {
+        assert_eq!(
+            parse_device_id("E4B063001BD5"),
+            Some([0xE4, 0xB0, 0x63, 0x00, 0x1B, 0xD5])
+        );
+        assert_eq!(parse_device_id("E4B063001BD"), None, "too short");
+        assert_eq!(parse_device_id("E4B063001BD5FF"), None, "too long");
+        assert_eq!(parse_device_id("E4B063001BZZ"), None, "not hex");
+        assert_eq!(parse_device_id(""), None);
+    }
+
+    /// The advertised name and the ID have to describe the same device — an app
+    /// that cross-checks them sees an inconsistent device otherwise, which is the
+    /// most likely reason a placeholder ID is rejected.
+    #[test]
+    fn the_advertised_name_is_derived_from_the_id() {
+        let id = [0xE4, 0xB0, 0x63, 0x00, 0x1B, 0xD5];
+        assert_eq!(device_name_suffix(&id), 7125, "0x1BD5 is 7125");
+
+        let mut buffer = [0u8; DEVICE_NAME_SIZE];
+        assert_eq!(format_device_name(&id, &mut buffer), "Progressor_7125");
+    }
+
+    /// Suffixes are always four digits: a short serial has to be zero-padded, or
+    /// the advertised name changes length between boards.
+    #[test]
+    fn short_serials_are_zero_padded() {
+        let mut buffer = [0u8; DEVICE_NAME_SIZE];
+        assert_eq!(
+            format_device_name(&[0, 0, 0, 0, 0x00, 0x2A], &mut buffer),
+            "Progressor_0042"
+        );
+        assert_eq!(
+            format_device_name(&[0, 0, 0, 0, 0xFF, 0xFF], &mut buffer),
+            "Progressor_5535",
+            "65535 wraps into four digits"
+        );
+    }
+
+    /// Two boards must not advertise the same name, which is exactly what the
+    /// placeholder guaranteed.
+    #[test]
+    fn different_ids_give_different_names() {
+        let mut left = [0u8; DEVICE_NAME_SIZE];
+        let mut right = [0u8; DEVICE_NAME_SIZE];
+        let a = format_device_name(&[0xAE, 0x27, 0x6E, 0x82, 0x50, 0x99], &mut left).to_owned();
+        let b = format_device_name(&[0xAE, 0x27, 0x6E, 0x82, 0x51, 0x02], &mut right).to_owned();
+        assert_ne!(a, b);
+    }
+
+    #[test]
     fn progressor_id_goes_out_least_significant_byte_first() {
         let mut buffer = [0u8; 16];
         let written = Response::ProgressorId([1, 2, 3, 4, 5, 6]).encode(&mut buffer);
@@ -570,8 +715,8 @@ mod tests {
             (Response::LowPowerWarning, 0),
             (Response::AppVersion(b"2.0.4"), 5),
             (Response::ProgressorId([0; DEVICE_ID_SIZE]), DEVICE_ID_SIZE),
-            (Response::RfdPeak, 0),
-            (Response::RfdPeakSeries, 0),
+            (Response::RfdPeak(0.0, 0), WEIGHT_MEASUREMENT_SIZE),
+            (Response::RfdPeakSeries(0.0, 0), WEIGHT_MEASUREMENT_SIZE),
         ];
         let mut buffer = [0u8; 64];
         for (response, expected) in responses {

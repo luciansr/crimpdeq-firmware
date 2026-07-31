@@ -159,6 +159,18 @@ pub enum SleepState {
     Ready(SleepReason),
 }
 
+/// Which peak-RFD command is running.
+///
+/// A single measurement reports one peak and stops; a series keeps reporting a
+/// peak per attempt until measurement is stopped.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Format)]
+pub enum RfdMode {
+    /// One peak, answered by response `0x02`.
+    Single,
+    /// Repeated peaks, each answered by response `0x03`.
+    Series,
+}
+
 /// Device state management
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceState {
@@ -183,6 +195,18 @@ pub struct DeviceState {
     pub sleep_state: SleepState,
     /// Most recently reported load, in kilograms — drives the status LED.
     pub latest_load_kg: f32,
+    /// The peak-RFD mode currently requested, if any.
+    pub rfd_mode: Option<RfdMode>,
+    /// Bumped when a peak-RFD measurement is requested, so the measurement task
+    /// can tell a new request from the one it is already running.
+    pub rfd_epoch: u32,
+    /// This device's Progressor ID.
+    ///
+    /// Resolved once at boot: the `DEVICE_ID` build variable when it holds a real
+    /// serial, otherwise the chip's own eFuse MAC. Held here rather than read
+    /// from `env!` at the point of use so the advertised name and the reported ID
+    /// cannot disagree — they are formatted from this one value.
+    pub device_id: [u8; DEVICE_ID_SIZE],
     /// A test-mode command waiting for the measurement task to apply it.
     #[cfg(feature = "test-mode")]
     pub pending_test_command: Option<crimpdeq_core::progressor::TestCommand>,
@@ -200,6 +224,9 @@ impl Default for DeviceState {
             ble_connected: false,
             sleep_state: SleepState::Awake,
             latest_load_kg: 0.0,
+            rfd_mode: None,
+            rfd_epoch: 0,
+            device_id: crimpdeq_core::progressor::PLACEHOLDER_DEVICE_ID,
             #[cfg(feature = "test-mode")]
             pending_test_command: None,
         }
@@ -241,6 +268,10 @@ impl DeviceState {
     pub fn stop_measurement(&mut self) {
         self.record_activity();
         self.measurement_status = MeasurementTaskStatus::Disabled;
+        // A peak-RFD run rides on the measurement path, so stopping measurement
+        // ends it too; leaving it armed would restart it on the next unrelated
+        // StartMeasurement.
+        self.rfd_mode = None;
     }
 
     /// Start taring process
@@ -297,6 +328,22 @@ impl DeviceState {
         }
     }
 
+    /// Begin a peak-RFD measurement.
+    ///
+    /// RFD rides on the ordinary measurement path rather than a second
+    /// acquisition mode: the samples it needs are the ones already being taken,
+    /// so starting one also starts measuring.
+    pub fn start_rfd(&mut self, mode: RfdMode) {
+        self.rfd_mode = Some(mode);
+        self.rfd_epoch = self.rfd_epoch.wrapping_add(1);
+        self.start_measurement();
+    }
+
+    /// Stop any peak-RFD measurement.
+    pub fn stop_rfd(&mut self) {
+        self.rfd_mode = None;
+    }
+
     /// Mark that peripherals are powered down and deep sleep can start.
     pub fn mark_sleep_ready(&mut self) {
         if let SleepState::Requested(reason) = self.sleep_state {
@@ -333,25 +380,10 @@ pub fn process(
             Some(DataPoint::from_response(response))
         }
         ControlOpCode::GetProgressorId => {
-            /// Number of hex characters needed per byte (2 hex chars = 1 byte)
-            const HEX_CHARS_PER_BYTE: usize = 2;
-            /// Hex radix for parsing hex strings
-            const HEX_RADIX: u32 = 16;
-
-            let device_id = env!("DEVICE_ID");
-            let mut bytes = [0u8; DEVICE_ID_SIZE];
-            for (i, byte) in bytes.iter_mut().enumerate() {
-                let char_pos = i * HEX_CHARS_PER_BYTE;
-                let next_char_pos = char_pos + HEX_CHARS_PER_BYTE;
-                if next_char_pos <= device_id.len()
-                    && let Ok(parsed_byte) =
-                        u8::from_str_radix(&device_id[char_pos..next_char_pos], HEX_RADIX)
-                {
-                    *byte = parsed_byte;
-                }
-            }
             info!("ProgressorId requested");
-            Some(DataPoint::from_response(Response::ProgressorId(bytes)))
+            Some(DataPoint::from_response(Response::ProgressorId(
+                device_state.device_id,
+            )))
         }
         ControlOpCode::GetCalibration => {
             info!("GetCalibration requested");
@@ -397,9 +429,20 @@ pub fn process(
             None
         }
         // Currently unimplemented operations
-        ControlOpCode::StartPeakRfdMeasurement
-        | ControlOpCode::StartPeakRfdMeasurementSeries
-        | ControlOpCode::SaveCalibration
+        ControlOpCode::StartPeakRfdMeasurement => {
+            info!("StartPeakRfdMeasurement requested");
+            device_state.start_rfd(RfdMode::Single);
+            None
+        }
+        ControlOpCode::StartPeakRfdMeasurementSeries => {
+            info!("StartPeakRfdMeasurementSeries requested");
+            device_state.start_rfd(RfdMode::Series);
+            None
+        }
+        // Still accepted and ignored. `SaveCalibration` is genuinely redundant
+        // here — points are persisted when they are applied — and no error store
+        // exists for the other two to read or clear.
+        ControlOpCode::SaveCalibration
         | ControlOpCode::ClearErrorInformation
         | ControlOpCode::GetErrorInformation => None,
     }
