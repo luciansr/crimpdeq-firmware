@@ -101,6 +101,7 @@ pub fn flash_and_capture_boot_log(timeout: Duration) -> Result<String> {
     if !elf.exists() {
         return Err(format!("firmware ELF not found at {}", elf.display()).into());
     }
+    ensure_probe_present()?;
 
     let log_path = std::env::temp_dir().join("crimpdeq-hil-boot.log");
     let sink = fs::File::create(&log_path)?;
@@ -126,6 +127,45 @@ pub fn flash_and_capture_boot_log(timeout: Duration) -> Result<String> {
     let _ = child.wait();
     release_probe();
     result
+}
+
+/// Fail early, and usefully, when no probe is visible.
+///
+/// "No connected probes were found" is a misleading message here, because the
+/// usual cause is not a missing cable. The firmware deep-sleeps after four idle
+/// minutes and calls `rtc.sleep_deep(&[])` — an **empty wake-source list** — so
+/// it cannot wake itself. Deep sleep also powers down the ESP32-C3's USB
+/// Serial/JTAG peripheral, so the board vanishes from USB *and* stops
+/// advertising, and only a power cycle brings it back.
+///
+/// That is easy to hit here: leave a board idle between two runs of the suite
+/// and the next one starts against a board that is no longer there.
+fn ensure_probe_present() -> Result<()> {
+    let listed = Command::new("probe-rs").arg("list").output();
+    let text = match listed {
+        Ok(output) => format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        // Let the flash step report a missing probe-rs; that is a different
+        // problem with its own message.
+        Err(_) => return Ok(()),
+    };
+
+    if !text.contains("No debug probes were found") {
+        return Ok(());
+    }
+    Err("no debug probe is visible.\n\
+         \n\
+         If the board was working a moment ago, it has most likely deep-slept: \
+         the firmware sleeps after 4 idle minutes and passes an empty wake-source \
+         list to rtc.sleep_deep(), so it cannot wake itself, and deep sleep also \
+         powers down the USB Serial/JTAG peripheral. The board disappears from USB \
+         and stops advertising until it is power-cycled.\n\
+         \n\
+         Unplug and replug the board, then run the suite again."
+        .into())
 }
 
 /// Leave the chip running after the probe detaches.

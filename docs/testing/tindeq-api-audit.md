@@ -39,6 +39,24 @@ The spec documents a 10-minute auto-shutdown. `IDLE_TIMEOUT_MS` is 4 minutes. An
 app that expects the device to stay awake for up to 10 idle minutes will see it
 disappear early. Deliberate (battery life), but it is a difference apps can notice.
 
+### 2b. Deep sleep has no wake source — *gap*
+
+`deep_sleep_task` calls `rtc.sleep_deep(&[])` with an **empty wake-source list**,
+so once the device sleeps it cannot wake itself. Only a reset or a power cycle
+brings it back. Deep sleep also powers down the ESP32-C3's USB Serial/JTAG
+peripheral, so a USB-attached board disappears from the bus as well as from the
+air — no probe, no advertising, nothing to reconnect to.
+
+On the shipped product this is defensible: there is a physical switch, and
+flipping it is the power cycle. On a bench board it is painful, and it is the
+single most disruptive thing about running the hardware suite — leave a board
+idle for four minutes between runs and the next one starts against a board that
+is no longer there. `crates/hil` detects the symptom and says so explicitly
+rather than reporting "no debug probes were found".
+
+Predates the current work (`52ca39e`). A timer wake source, or simply not
+sleeping while USB is attached, would remove the trap.
+
 ### 3. Battery sampling does not reset the idle timer — *behavioural*
 
 `counts_as_activity()` excludes `SampleBattery`, so an app that polls only the

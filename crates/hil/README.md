@@ -71,6 +71,20 @@ times out of five. This is the case that used to be broken: one shared queue
 meant a measurement could evict a queued control response, and the Tindeq app
 polls battery while measuring.
 
+## If the board disappears
+
+The firmware deep-sleeps after **4 idle minutes** and calls `rtc.sleep_deep(&[])`
+with an empty wake-source list, so it cannot wake itself. Deep sleep also powers
+down the ESP32-C3's USB Serial/JTAG peripheral, so the board vanishes from USB
+*and* stops advertising — `probe-rs list` finds nothing and a scan finds nothing.
+
+Only a power cycle brings it back. Unplug and replug. The harness checks for a
+probe before flashing and says this explicitly rather than reporting "no debug
+probes were found", which sends you looking for a cable fault that isn't there.
+
+The practical consequence: don't leave long gaps between runs. A full suite takes
+~200 s and keeps the device busy throughout, so it never sleeps mid-run.
+
 ## Interactive use
 
 The same code, driven by hand. Replaces the former Python client, so there is
