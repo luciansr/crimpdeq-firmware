@@ -196,12 +196,12 @@ async fn main(spawner: Spawner) -> ! {
         .expect("ADS1220 initialization failed")
     };
     #[cfg(feature = "test-mode")]
-    let load_cell = sensor::Sensor::new(
+    let load_cell = sensor::Sensor::new(crimpdeq_core::sensor::mock::MockLoadCell::new(
         sensor::STARTUP_WAVEFORM,
         ADC_RATE_HZ,
         flash,
         FlashStorage::SECTOR_SIZE,
-    );
+    ));
 
     // Announce the pipeline once, loudly. The test-mode banner is logged at
     // error level on purpose: it is the highest-visibility level defmt has, so

@@ -11,6 +11,8 @@ pub mod ads1220;
 pub mod mock;
 pub mod nau7802;
 #[cfg(feature = "test-mode")]
+pub mod paced;
+#[cfg(feature = "test-mode")]
 pub mod waveform;
 
 /// Assemble three big-endian bytes (MSB first) from a 24-bit ADC into a

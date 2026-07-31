@@ -113,7 +113,15 @@ pub use ads::{CONFIG as ADS_CONFIG, Sensor};
 /// The synthetic load cell used by test mode.
 #[cfg(feature = "test-mode")]
 mod mock {
-    use crimpdeq_core::sensor::{mock::MockLoadCell, waveform::WaveformConfig};
+    use crimpdeq_core::sensor::{
+        LoadCell,
+        mock::MockLoadCell,
+        paced::{Paced, Pacer},
+        waveform::WaveformConfig,
+    };
+    use embassy_time::{Duration, Ticker};
+
+    use crate::rates::ADC_RATE_HZ;
 
     /// The waveform the device starts up generating.
     ///
@@ -133,7 +141,100 @@ mod mock {
         table: crimpdeq_core::sensor::waveform::DEFAULT_TABLE,
     };
 
-    pub type Sensor<'d> = MockLoadCell<esp_storage::FlashStorage<'d>>;
+    /// Paces the mock from the embassy timer at the acquisition rate.
+    ///
+    /// A [`Ticker`] rather than a delay per sample: it tracks absolute
+    /// deadlines, so the rate does not drift by however long generating each
+    /// sample took. This is the half of the pacing that needs a clock, which is
+    /// why it lives here — `crates/core` is deliberately clock-free, and holds
+    /// the [`Paced`] wrapper and the host tests for the invariant instead.
+    pub struct TickerPacer(Ticker);
+
+    impl TickerPacer {
+        /// A pacer ticking at the compile-time acquisition rate.
+        pub fn at_adc_rate() -> Self {
+            Self(Ticker::every(Duration::from_hz(ADC_RATE_HZ as u64)))
+        }
+    }
+
+    impl Pacer for TickerPacer {
+        async fn wait_next(&mut self) {
+            self.0.next().await;
+        }
+    }
+
+    /// The synthetic load cell, paced so that it behaves like a real converter.
+    ///
+    /// Wrapping is not optional. The measurement loop has no timer of its own:
+    /// it relies on `read_raw` blocking until the ADC has a conversion ready,
+    /// which is what every real driver does and what paces the loop at
+    /// [`ADC_RATE_HZ`]. Used bare, the mock returns instantly and turns that loop
+    /// into an `await`-free spin that starves every other task. See
+    /// [`crimpdeq_core::sensor::paced`] for the full account and the tests.
+    pub struct MockSensor<'d>(Paced<MockLoadCell<esp_storage::FlashStorage<'d>>, TickerPacer>);
+
+    impl<'d> MockSensor<'d> {
+        /// Wrap a mock, pacing it at the compile-time acquisition rate.
+        pub fn new(inner: MockLoadCell<esp_storage::FlashStorage<'d>>) -> Self {
+            Self(Paced::new(inner, TickerPacer::at_adc_rate()))
+        }
+
+        /// The waveform currently being generated.
+        pub fn config(&self) -> &WaveformConfig {
+            self.0.inner().config()
+        }
+
+        /// Replace the waveform being generated.
+        pub fn set_config(&mut self, config: WaveformConfig) {
+            self.0.inner_mut().set_config(config);
+        }
+    }
+
+    impl LoadCell for MockSensor<'_> {
+        type Error = <MockLoadCell<esp_storage::FlashStorage<'static>> as LoadCell>::Error;
+
+        async fn read_raw(&mut self) -> Result<i32, Self::Error> {
+            self.0.read_raw().await
+        }
+
+        fn to_kg(&self, raw: i32) -> f32 {
+            self.0.to_kg(raw)
+        }
+
+        async fn tare(&mut self) -> Result<(), Self::Error> {
+            self.0.tare().await
+        }
+
+        async fn perform_calibration(&mut self) -> Result<f32, Self::Error> {
+            self.0.perform_calibration().await
+        }
+
+        fn apply_multi_point_calibration(&mut self, points: &[(f32, f32)]) -> bool {
+            self.0.apply_multi_point_calibration(points)
+        }
+
+        fn current_calibration_factor(&self) -> f32 {
+            self.0.current_calibration_factor()
+        }
+
+        fn get_calibration_factor(&mut self) -> Result<f32, Self::Error> {
+            self.0.get_calibration_factor()
+        }
+
+        fn default_calibration_factor(&mut self) -> Result<(), Self::Error> {
+            self.0.default_calibration_factor()
+        }
+
+        async fn power_up(&mut self) -> Result<(), Self::Error> {
+            self.0.power_up().await
+        }
+
+        async fn power_down(&mut self) -> Result<(), Self::Error> {
+            self.0.power_down().await
+        }
+    }
+
+    pub type Sensor<'d> = MockSensor<'d>;
 }
 
 #[cfg(feature = "test-mode")]
