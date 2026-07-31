@@ -619,7 +619,6 @@ mod tests {
         assert_eq!(f32::from_le_bytes(buffer[6..10].try_into().unwrap()), 20.0);
     }
 
-    #[test]
     /// The shipped placeholder has to be recognisable, because it is what the
     /// firmware falls back off of when deriving an ID from the chip.
     #[test]

@@ -39,6 +39,28 @@ holds the decision, host-tested:
   on every cycle, which an app would show constantly.
 - **Never below 2000 mV.** An unpopulated divider floats near zero, which is most
   bench boards. Warning there would make the feature noise.
+- **Never on one reading.** Three consecutive low readings are required, ~2 minutes
+  at the task's 45 s cadence. What sits behind the warning is `rtc.sleep_deep(&[])`
+  with no wake source (§2b), so a false positive is not a spurious notification —
+  it is a board that has left USB *and* the air until someone unplugs it. A
+  floating input drifts, and drifting *through* the plausible band is not evidence
+  of a battery; a discharging cell stays low, a floating pin does not.
+- **No shutdown in `test-mode` builds.** A simulated load cell means a bench board,
+  where powering down costs a physical unplug and proves nothing. The warning is
+  still emitted, so the notification path stays exercised.
+
+### 1b. Test-mode builds report a nominal battery — *new*
+
+A board with no pack has a floating divider input. This one read **1492 mV**, and
+that is what went to the app, which showed a dead battery — an app that gates
+"start measurement" on battery level then refuses to measure, and the device looks
+broken for a reason unrelated to anything under test.
+
+`test-mode` builds substitute **4100 mV** for any reading below 2000 mV, logged at
+`warn` level. A test-mode board with a real pack still reports the real pack, and
+production builds are byte-identical — the substitution is behind `cfg`.
+`the_reported_battery_does_not_look_flat_to_an_app` asserts it from the BLE side,
+against an app's threshold rather than the firmware's constant.
 
 ### 2. Idle timeout is 4 minutes, not 10 — *behavioural*
 

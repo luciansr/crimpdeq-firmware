@@ -653,3 +653,39 @@ fn device_answers_the_standard_information_commands() {
         "no usable calibration factor"
     );
 }
+
+/// The reported battery must look like a working pack to an app.
+///
+/// A bench board has no battery, so the divider input floats — this one reported
+/// 1492 mV. Apps read that as flat: they show a dead-battery indicator, and at
+/// least one declines to start a measurement at all, so the device appears broken
+/// for a reason that has nothing to do with the firmware under test. A test-mode
+/// build substitutes a nominal pack.
+///
+/// The bound is deliberately the *app's* question — "is this battery usable?" —
+/// not "did the substitution happen", so a real pack on a test-mode board passes
+/// this test on its own merits.
+#[test]
+#[ignore = "requires a connected board"]
+fn the_reported_battery_does_not_look_flat_to_an_app() {
+    let battery = with_device(|device| {
+        Box::pin(async move { device.battery_mv(Duration::from_secs(3)).await })
+    })
+    .expect("no battery reading");
+
+    // Spelled out rather than imported from `crimpdeq_core`: this crate decodes
+    // the wire format independently on purpose, and that extends to the numbers
+    // it judges the device by. This is an app's threshold, not the firmware's.
+    const FLAT_MV: u32 = 3300;
+
+    assert!(
+        battery >= FLAT_MV,
+        "reported {battery} mV, at or below the {FLAT_MV} mV an app treats as \
+         empty. A floating divider on a board with no pack must not be reported \
+         verbatim"
+    );
+    assert!(
+        battery <= 4500,
+        "reported {battery} mV, above anything a single-cell LiPo reaches"
+    );
+}

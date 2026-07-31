@@ -522,6 +522,25 @@ async fn battery_voltage_task(
 
         // Calculate battery voltage through the on-board resistor divider.
         let battery_voltage_mv = crimpdeq_core::battery::battery_mv_from_adc(adc_voltage_mv as u32);
+
+        // A test-mode board is a bench board, and a bench board usually has no
+        // pack: the divider input floats and reports a couple of hundred
+        // millivolts of nothing. Apps read that as a flat battery and some refuse
+        // to start a measurement, so the device looks broken for a reason that has
+        // nothing to do with what is being tested. Substitute a nominal healthy
+        // pack, loudly. A real pack on a test-mode board still reports itself.
+        #[cfg(feature = "test-mode")]
+        let battery_voltage_mv = {
+            let reported = crimpdeq_core::battery::reported_battery_mv(battery_voltage_mv);
+            if reported != battery_voltage_mv {
+                warn!(
+                    "TEST MODE: no battery detected ({} mV); reporting {} mV",
+                    battery_voltage_mv, reported
+                );
+            }
+            reported
+        };
+
         info!("Battery voltage: {:?}", battery_voltage_mv);
 
         // Update device state
@@ -536,20 +555,26 @@ async fn battery_voltage_task(
         // notification goes out on the lossless control queue, and the shutdown
         // is requested afterwards so it has a chance to leave.
         if low_battery.update(battery_voltage_mv) {
-            error!(
-                "Battery empty at {} mV; warning and shutting down",
-                battery_voltage_mv
-            );
+            error!("Battery empty at {} mV; warning", battery_voltage_mv);
             DataPoint::from_response(Response::LowPowerWarning)
                 .send(channels)
                 .await;
-            // Let the notification task drain before the device sleeps.
-            Timer::after(Duration::from_millis(500)).await;
-            critical_section::with(|cs| {
-                DEVICE_STATE
-                    .borrow_ref_mut(cs)
-                    .request_sleep(SleepReason::ShutdownCommand);
-            });
+
+            // A test-mode build has a simulated load cell, which means it is on a
+            // bench, which means the divider input is very likely floating rather
+            // than reading a pack. Powering down on that reading costs a physical
+            // unplug — deep sleep arms no wake source and takes USB Serial/JTAG
+            // down with it — so the warning is emitted and the shutdown is not.
+            #[cfg(not(feature = "test-mode"))]
+            {
+                // Let the notification task drain before the device sleeps.
+                Timer::after(Duration::from_millis(500)).await;
+                critical_section::with(|cs| {
+                    DEVICE_STATE
+                        .borrow_ref_mut(cs)
+                        .request_sleep(SleepReason::ShutdownCommand);
+                });
+            }
         }
 
         Timer::after(Duration::from_secs(45)).await;

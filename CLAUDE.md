@@ -249,6 +249,15 @@ it is mutually exclusive with every `sensor-*` feature. Adding the flag to a
 default build is a compile error; you have to drop the real sensor explicitly.
 Startup also logs a banner at `error` level, and the status LED shows magenta.
 
+Two concessions to the bench, both `cfg`-gated so production builds are unchanged.
+A board running test mode has no battery, so its divider input **floats** — this
+one read 1492 mV, which apps display as a dead battery and at least one treats as
+a reason not to start measuring at all. Test-mode builds therefore report a nominal
+**4100 mV** for any reading below 2000 mV (logged at `warn`), and never power the
+device down on a battery reading: deep sleep arms no wake source, so a false
+positive costs a physical unplug. A test-mode board with a real pack still reports
+that pack.
+
 ```bash
 cd crates/firmware
 
