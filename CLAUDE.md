@@ -76,7 +76,7 @@ Three layers of test, and each catches what the others cannot:
 
 | Layer | Command | Catches |
 | ----- | ------- | ------- |
-| Host unit tests | `cargo test` | Logic: resampling arithmetic, waveform shapes, protocol codec, calibration |
+| Host unit tests | `cargo test` | Logic: resampling arithmetic, pacing schedule, waveform shapes, protocol codec, calibration |
 | Compile-time guards | CI `rate-guards` job | Configurations that must not build (a fractional rate ratio) |
 | Hardware-in-the-loop | `cargo test -p crimpdeq-hil -- --ignored` | Anything needing a real executor, radio and clock |
 
@@ -111,6 +111,13 @@ The load-cell ADC is selected at compile time by a mutually-exclusive `sensor-*`
 default is the bit-banged HX711 (upstream behavior). `crates/firmware/src/sensor.rs` resolves
 the concrete driver and the BLE packet size; register-based drivers live in
 `crates/core::sensor` (host-tested with a mock bus).
+
+The `LoadCell` trait carries two lifecycle points beyond the obvious `read_raw`.
+`read_raw` must **block until the converter has a conversion**, because that is
+what paces the measurement loop — the loop has no timer of its own. And
+`start_run()` (a no-op by default) marks the beginning of a measurement run, for
+drivers that keep a schedule or a phase of their own. Real drivers need neither
+beyond the first: they wait on DRDY, and no supported converter has a FIFO.
 
 | Sensor  | Feature          | Bus  | Firmware pins                          | Rate feature(s)                           | ADC rate   |
 | ------- | ---------------- | ---- | -------------------------------------- | ----------------------------------------- | ---------- |
@@ -249,14 +256,28 @@ it is mutually exclusive with every `sensor-*` feature. Adding the flag to a
 default build is a compile error; you have to drop the real sensor explicitly.
 Startup also logs a banner at `error` level, and the status LED shows magenta.
 
-Two concessions to the bench, both `cfg`-gated so production builds are unchanged.
-A board running test mode has no battery, so its divider input **floats** — this
-one read 1492 mV, which apps display as a dead battery and at least one treats as
-a reason not to start measuring at all. Test-mode builds therefore report a nominal
-**4100 mV** for any reading below 2000 mV (logged at `warn`), and never power the
-device down on a battery reading: deep sleep arms no wake source, so a false
-positive costs a physical unplug. A test-mode board with a real pack still reports
-that pack.
+Three concessions to the bench, all `cfg`-gated so production builds are unchanged.
+
+**The battery.** A board running test mode has no battery, so its divider input
+**floats** — this one read 1492 mV, which apps display as a dead battery and at
+least one treats as a reason not to start measuring at all. Test-mode builds
+therefore report a nominal **4100 mV** for any reading below 2000 mV (logged at
+`warn`), and never power the device down on a battery reading. A test-mode board
+with a real pack still reports that pack.
+
+**The idle timeout does not sleep.** `sleep_deep(&[])` arms no wake source and
+takes USB Serial/JTAG down with it, so an idle bench board vanishes from the air
+*and* the debugger until a human presses reset — it cost three resets in one
+session before this changed. A test-mode build logs
+`TEST MODE: idle for … staying awake` and resets its own activity timer instead.
+Same reasoning as the battery: on a board that exists to be tested, a sleep nobody
+asked for costs a physical unplug.
+
+**A client's explicit `Shutdown` (`0x6E`) still sleeps**, in every build. That is
+ISSUES.md §1 and is deliberately untouched here — it is a protocol behaviour, not
+a bench concession, and app.crimpdeq.com sends it as disconnect cleanup. If a
+test-mode board disappears right after an app disconnects, this is why; the idle
+timeout is no longer a candidate.
 
 ```bash
 cd crates/firmware
@@ -309,6 +330,11 @@ Two supporting changes, both `test-mode` only:
   generator means a run can open halfway up a plateau — different every time, and
   nothing like a pull. Starting from the top of the cycle makes runs begin at rest
   and makes two runs of the same waveform comparable.
+
+Both now happen through `LoadCell::start_run()`, which the measurement loop calls
+on the epoch change for **every** sensor. The same call resynchronises the mock's
+pacer, which is what stops an idle gap being replayed as a burst — see "Fixed this
+session" below for why that mattered.
 
 Measured on hardware after the change: **−0.05 … 46.73 kg** (the floor is noise,
 the peak is 45 kg plus tremor), against **−30 … +3 kg** before.
@@ -407,6 +433,17 @@ in [`docs/hardware/`](docs/hardware/README.md), plus
   `crimpdeq` BLE client: measures the observed report rate, timestamp jitter,
   dropped packets and whether a generated tone survives the resampler.
 
+`measure` also reports the run's **first timestamp**, and `--settle-ms 0` turns
+off the 400 ms window that otherwise discards a run's opening. The default settle
+exists to drop whatever `btleplug` buffered before the run, but it also hides the
+origin — so with a settle in play the report says the number is not the origin,
+rather than printing it as though it were. That distinction is what separated a
+real pacing defect from a delivery race:
+
+```bash
+cargo run -p crimpdeq-hil -- measure --seconds 3 --settle-ms 0
+```
+
 ## Roadmap (multi-sensor support)
 
 Delivered as a stack of small branches off `main`, **restructure first**:
@@ -436,10 +473,10 @@ sections and readiness timeout are device-specific); only its calibration lives 
 
 ## Current state, open defects and open questions
 
-Branch `feat/test-mode-resampler`, 21 commits off `main`, **nothing pushed and no
-PR** — opening PRs is the maintainer's job, not an agent's. Host tests: 132 in
-`crates/core`, 21 in `crates/hil`. Hardware suite: **24 pass, 1 deliberate fail**
-(see the open defect below).
+Branch `feat/test-mode-resampler`, 21 commits off `main` plus **uncommitted work**
+(the pacing fix below), **nothing pushed and no PR** — opening PRs is the
+maintainer's job, not an agent's. Host tests: 137 in `crates/core`, 21 in
+`crates/hil`. Hardware suite at `fast` (1000 → 1000): **25 pass, 0 fail**.
 
 ### Open defects
 
@@ -456,34 +493,79 @@ raised upstream on its own with its capture or failing test attached. Currently:
    click" actually is. An earlier connection-churn hypothesis was disproved by
    instrumenting the connection `select`; ISSUES.md records it as superseded so
    it is not re-investigated.
-3. **A run's timestamps do not start at zero** — *confirmed, cause not established*.
-4. **The idle timeout runs while connected** — *behavioural*.
+3. **A run's timestamps do not start at zero** — **fixed**, root cause below.
+   ISSUES.md §3 still describes it as open with the cause unknown and needs
+   rewriting.
+4. **The idle timeout runs while connected** — *behavioural*, and no longer
+   reachable in a test-mode build (see below).
 
 Keep that file honest: it distinguishes confirmed from hypothesised, and says
 where a cause is not yet established rather than guessing.
 
-**A run's timestamps do not start at zero.** `a_run_starts_its_clock_from_zero` in
-`crates/hil` fails on purpose — it is a red test for red behaviour, not a flake.
-A controlled run (stop, wait 300 ms, start, keep the first packet) reports a first
-timestamp of **6 756 250 µs** where the API contract says 6250 µs, the centre of
-the first averaging window at 80 Hz. That is output index 540, so the resampler's
-counter is free-running across runs instead of restarting, and an app plots each
-run at an arbitrary offset along its time axis.
+### Fixed this session: the mock's pacer replayed every missed tick
 
-It survived 24 green tests because **every other timing assertion measures
-*spacing*, and spacing is blind to the origin**: a run beginning at 250 s is
-perfectly spaced, monotonic and jitter-free. When adding timing coverage, ask what
-an assertion cannot see.
+The defect that read as "a run's timestamps do not start at zero" was never in
+the resampler. `Decimator::reset()`, the epoch bump and the loop's reset branch
+were all doing exactly what they said. The fault was in how the mock was paced.
 
-Not yet bisected. `0x65` does reach `DeviceState::start_measurement`, which does
-bump `measurement_epoch`, and the measurement loop does call `Decimator::reset()`
-when it observes a change — so one of those three is not doing what it reads as
-doing. Start by logging `epoch`/`last_epoch` and the first `Output.index` after a
-start. Full write-up in [`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) §8.
+`TickerPacer` used embassy's `Ticker`, whose `next()` advances its deadline by
+one period per tick and **never skips a missed one**. The measurement loop polls
+the pacer only while a run is active, so every second spent stopped left
+`ADC_RATE_HZ` ticks already due. The next run read them back to back, as fast as
+the CPU could synthesise samples — no `await` ever suspending, because every
+deadline was already in the past.
+
+Measured on a XIAO at 320 Hz: a 30 s pause made the next run dump ~9600 samples
+in under a second, overrun the packet queue, log **2928 dropped packets blamed on
+BLE**, and open its timeline 6 439 062 µs from zero. Every downstream assertion
+still passed, because counter-derived timestamps stay perfectly spaced however
+fast the samples behind them arrive. It is mock-only: real drivers wait on DRDY
+and no supported converter has a FIFO to hand back a backlog.
+
+The fix has three parts, and the shape of it matters more than the patch:
+
+- **`LoadCell::start_run()`**, a provided method defaulting to a no-op. The run
+  boundary is now part of the sensor interface rather than a `#[cfg(test-mode)]`
+  call to `restart_waveform()`. The firmware knew when a run started; it just had
+  no general way to say so.
+- **`Pacer::reset()`**, *required*, not defaulted. A pacer owns a clock and stops
+  being polled between runs; what to do about that gap is not a decision anyone
+  should make by omission.
+- **`paced::Schedule`** in `crates/core` holds the deadline arithmetic, clock-free
+  and host-tested. `next_deadline()` **drops** missed ticks instead of replaying
+  them and is always strictly in the future, which is what keeps the caller's wait
+  a real suspension point. `TimerPacer` in the firmware supplies only "sleep until
+  this instant" via `Timer::at`.
+
+Verified on hardware at 320 Hz: a 10 s run after a 30 s idle went from 2960
+samples to 3180, back-to-back runs deliver a full 3200, and no drop warning
+appears at any run boundary.
+
+**What remains is much smaller and is not the same bug.** With `--settle-ms 0`,
+four consecutive 1000 Hz runs reported first timestamps of 22500, **500**, 22500,
+22500 µs. The 500 µs run is the contract exactly, so the device's origin is
+right; what varies is whether the *opening packet is delivered*. When it is not,
+exactly one packet is missing, with no drop counted on the device and no gap in
+the capture. That race is in the subscription path — peripheral stack, Windows or
+`btleplug` — and was **not** root-caused. `a_run_starts_its_clock_from_zero`
+therefore tolerates one packet and says so; the bound still fails hard on the
+original defect, which opened runs ~2060 samples — a hundred packets — late.
+
+**Why it hid for so long, which is the transferable part.** It survived 24 green
+tests because **every other timing assertion measures *spacing*, and spacing is
+blind to the origin**: a run beginning at 250 s is perfectly spaced, monotonic
+and jitter-free. Worse, the drop counter *did* fire — it just blamed BLE, which
+was innocent. When adding timing coverage, ask what an assertion cannot see; when
+reading a diagnostic, ask whether it can distinguish the thing it names from the
+thing upstream of it. Background in
+[`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) §8, which
+predates the fix.
 
 ### Decisions waiting on the maintainer
 
-Both are behaviour changes with real tradeoffs, deliberately **not** made unasked:
+These are behaviour changes with real tradeoffs, deliberately **not** made unasked.
+Both sleep entries below still apply to **production** builds; test mode no longer
+sleeps on an idle timeout at all.
 
 - **The 4-minute idle timeout runs even while a client is connected** (the log
   shows `Device idle for … (connected: true)`). Connect from an app, spend four
@@ -494,7 +576,8 @@ Both are behaviour changes with real tradeoffs, deliberately **not** made unaske
   recovers, and it takes USB Serial/JTAG down with it — a board on the bench leaves
   USB *and* the air. Defensible on the shipped product, which has a physical
   switch. A timer wake source, or not sleeping while USB is attached, removes the
-  trap. See audit §2b. Predates this work (`52ca39e`).
+  trap. See audit §2b. Predates this work (`52ca39e`). Still reachable in test mode
+  through a client's `Shutdown` (ISSUES.md §1), just not through the idle timer.
 - **An idle-connection disconnect** would answer "how do I stop one app hogging the
   device". BLE has no way for a second central to steal a link, and single-client
   is the right model here (measurement state, tare and RFD are global), so the only
@@ -509,6 +592,15 @@ Confirmed on a XIAO ESP32-C3 in test mode, including through the real
 [app.crimpdeq.com](https://app.crimpdeq.com/) client over Web Bluetooth: reported
 battery 4100 mV, firmware version, 81.0 Hz observed, 5 samples/packet, live plotting.
 
+Since then, at the top of the rate ladder:
+
+- **320 → 320 (native).** 320.00 Hz observed, spacing 3125.0 µs with a 3125..3125 µs
+  range, zero jitter, zero gaps, zero malformed packets, and a 3 Hz tone recovered
+  at 3.001 Hz / 20.000 kg.
+- **1000 → 1000 (`fast`).** The full HIL suite, 25 of 25, at 22 samples/packet and
+  ~45 notifications a second — the deepest queue and the most likely config to drop
+  packets. Also driven through **app.crimpdeq.com and the Frez app**, both working.
+
 Still unverifiable here, and worth saying plainly rather than assuming:
 
 - **The low-battery warning path.** Needs a real pack discharging below 3.3 V; the
@@ -518,6 +610,30 @@ Still unverifiable here, and worth saying plainly rather than assuming:
 - **Absolute force accuracy.** The load cell is mocked by design; the resample
   chain and protocol are what these tests cover.
 - **The status LED**, on a board with none wired.
+
+### Deferred, and why — pick these up next
+
+These are *unrun checks and one open question*, not known failures. None is
+blocking, and none should be written up as passing until someone runs it.
+
+- **The rest of the HIL matrix.** The pacer fix was verified at 320 → 320 by hand
+  and at `fast` (1000 → 1000) by the full suite. **`default` (80 → 80) has not
+  been re-run since the change**, and neither have `decimate-2` (320 → 160),
+  `decimate-4` or `decimate-25`. `default` is the shipped shape and
+  `decimate-2` is what a real NAU7802 at 320 SPS would use, so those two are the
+  ones worth the time:
+  `CRIMPDEQ_HIL_CONFIG=decimate-2 cargo test -p crimpdeq-hil -- --ignored --test-threads=1`
+- **Test mode refusing the idle deep sleep.** The code path is straightforward
+  and both builds compile, but the `TEST MODE: idle for … staying awake` warning
+  has never been *observed*. Confirming it needs the board genuinely untouched
+  for over four minutes with RTT attached — connecting from an app does not
+  test it, because a connection is activity and activity resets the timer, so
+  the old behaviour would look identical.
+- **The one-packet delivery race is not root-caused.** Roughly one run in four
+  loses its opening notification, with no drop counted on the device. Whether
+  that is the peripheral's stack, Windows, or `btleplug` is unknown; it is
+  tolerated by the test, not explained. A capture on a second host — or a Linux
+  BlueZ run — would say which side owns it.
 
 ### Working with the hardware
 
