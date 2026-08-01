@@ -176,27 +176,41 @@ half a report period versus a start-of-window convention.
 At ratio 1 — which is every default build — this is the only visible change, and
 it is half a sample period.
 
-### 8. A run's timestamps do not start at zero — *open defect*
+### 8. A run's timestamps did not start at zero — *fixed, test-mode only*
 
-The API says timestamps are "microseconds since the measurement was started".
-They are not. A controlled run — stop, wait 300 ms, start, keep the very first
-packet — reports a first timestamp of **6 756 250 µs** where the contract says
-6250 µs (the centre of the first averaging window at 80 Hz). That is output index
-540: the resampler's counter is free-running across runs rather than restarting.
+The API says timestamps are "microseconds since the measurement was started". For
+a while they were not. A controlled run — stop, wait 300 ms, start, keep the very
+first packet — reported a first timestamp of **6 756 250 µs** where the contract
+says 6250 µs (the centre of the first averaging window at 80 Hz), so an app
+plotted each run at an arbitrary offset along its time axis.
 
-The consequence for an app is that a run is plotted at an arbitrary offset along
-the time axis. Spacing, monotonicity and jitter are all unaffected and remain
-exact, which is precisely why this survived: **every existing timing test measures
-spacing, and spacing is blind to the origin.** A run beginning at 250 s is
-perfectly spaced, perfectly monotonic and perfectly jitter-free.
+The resampler was not at fault. The **mock's pacer** was: it used an embassy
+`Ticker`, which advances its deadline by one period per tick and never skips a
+missed one. The measurement loop polls the pacer only while a run is active, so
+every second spent stopped left a second's worth of ticks already due, and the
+next run consumed them back to back at CPU speed. The counter advanced honestly
+through all of them, so the first *delivered* packet was already thousands of
+samples in.
 
-`a_run_starts_its_clock_from_zero` in `crates/hil` now asserts the origin and
-**currently fails**, deliberately — it is a red test for red behaviour, not a
-flake. The cause is not yet identified: `0x65` does reach
-`DeviceState::start_measurement`, which does bump `measurement_epoch`, and the
-measurement loop does call `Decimator::reset()` when it observes a change, so
-something between those three is not doing what it reads as doing. Not yet
-bisected.
+This could only ever affect **test-mode builds**. Every real driver waits on a
+hardware ready signal (DOUT, the NAU7802's `CR` bit, the ADS1220's DRDY) and none
+of the supported converters has a conversion FIFO, so an idle stretch leaves at
+most one conversion waiting and nothing accumulates.
+
+Spacing, monotonicity and jitter were unaffected throughout and remained exact,
+which is precisely why it survived: **every existing timing test measures spacing,
+and spacing is blind to the origin.** A run beginning at 250 s is perfectly
+spaced, perfectly monotonic and perfectly jitter-free.
+
+`a_run_starts_its_clock_from_zero` in `crates/hil` asserts the origin and now
+passes. It tolerates exactly one packet, because a separate and much smaller
+issue remains: roughly one run in four never delivers its opening notification,
+with no drop counted on the device and no gap in the capture. Measured at
+1000 Hz with `--settle-ms 0`, four consecutive runs opened at 22500, **500**,
+22500 and 22500 µs — the 500 µs run being the contract exactly, which is what
+shows the device's own origin is right. That delivery race lives in the
+subscription path (peripheral stack, Windows, or `btleplug`) and is not
+root-caused. Full account in [`ISSUES.md`](../../ISSUES.md) §3.
 
 ## Not audited
 

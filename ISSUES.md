@@ -141,35 +141,67 @@ connection loop, so this is very likely pre-existing.
 
 ---
 
-## 3. A run's timestamps do not start at zero — *confirmed defect, cause not established*
+## 3. A run's timestamps did not start at zero — *fixed, test-mode only*
 
-**Symptom.** An app plots each run at an arbitrary offset along its time axis.
+**Symptom.** An app plotted each run at an arbitrary offset along its time axis.
 
 **Evidence.** The Tindeq API defines the timestamp as "microseconds since the
 measurement was started". A controlled run — stop, wait 300 ms, start, keep the
-very first packet — reports a first timestamp of **6 756 250 µs** where the
+very first packet — reported a first timestamp of **6 756 250 µs** where the
 contract says **6250 µs** (the centre of the first averaging window at 80 Hz).
-That is output index 540, so the resampler's counter is free-running across runs
-rather than restarting. The shared HIL session independently showed 7 756 250 µs.
+The shared HIL session independently showed 7 756 250 µs, and a later capture at
+320 Hz showed 6 439 062 µs against a contract of 1562 µs.
 
-**Why it went unnoticed.** Every other timing assertion measures *spacing*, and
-spacing is blind to the origin: a run beginning at 250 s is perfectly spaced,
-perfectly monotonic and perfectly jitter-free. It passed 24 green tests.
-`a_run_starts_its_clock_from_zero` in `crates/hil` now asserts the origin and
-**fails on purpose** — a red test for red behaviour, not a flake.
+**Cause: the mock's pacer replayed every tick it missed while stopped.** Not the
+resampler, which was the obvious suspect and was innocent — `0x65` reaches
+`DeviceState::start_measurement`, the epoch bump happens, and `Decimator::reset()`
+runs. All three were correct.
 
-**Not yet bisected.** `0x65` does reach `DeviceState::start_measurement`, which
-does bump `measurement_epoch`, and the measurement loop does call
-`Decimator::reset()` when it observes a change — so one of those three is not
-doing what it reads as doing. Log `last_epoch → epoch` in the reset branch and the
-first `Output.index` after a start.
+The mock was paced by an embassy `Ticker`, whose `next()` advances its deadline by
+one period per tick and **never skips a missed one**. The measurement loop polls
+the pacer only while a run is active, so every second spent stopped left
+`ADC_RATE_HZ` ticks already due. The next run consumed them back to back, as fast
+as the CPU could synthesise samples, with nothing ever suspending because every
+deadline was already in the past. The resampler's counter advanced honestly
+through all of them, so the run's first *delivered* packet was already thousands
+of samples in.
 
-**One alternative worth ruling out first.** The failing test passes
-`settle = Duration::ZERO` to `Device::record`, and the normal 400 ms settle exists
-to drain notifications `btleplug` buffered *before* the stop. Stale buffered
-packets would carry old timestamps and produce this reading without any firmware
-fault. What that does **not** explain is the shared session's 7 756 250 µs, which
-used the full 400 ms settle with `record` as the first action after connect.
+Measured at 320 Hz: a 30 s pause made the following run produce ~9600 samples in
+under a second, overrun the packet queue, and log **2928 dropped packets blamed on
+BLE** — a diagnostic naming the wrong culprit, since the link was fine.
+
+**Scope: test-mode builds only.** Real drivers wait on a hardware ready signal —
+HX711 on DOUT, NAU7802 on the `CR` bit, ADS1220 on DRDY — and none of the
+supported converters has a conversion FIFO, so an idle stretch leaves at most one
+conversion waiting. Nothing accumulates. A production build never had this defect,
+which is also why it took a mock to find it.
+
+**Fix.** `LoadCell::start_run()` makes the run boundary part of the sensor
+interface (no-op by default, called for every sensor on the epoch change);
+`Pacer::reset()` is required rather than defaulted; and `paced::Schedule` in
+`crates/core` holds the deadline arithmetic, host-tested, dropping missed ticks
+instead of replaying them.
+
+**Verified.** At 320 Hz, a 10 s run after a 30 s idle went from 2960 samples to
+3180, back-to-back runs deliver a full 3200, and no drop warning appears at any
+run boundary. The full HIL suite at 1000 → 1000 passes 25 of 25.
+
+**What remains, and it is not this defect.** With `--settle-ms 0`, four
+consecutive 1000 Hz runs reported first timestamps of 22500, **500**, 22500,
+22500 µs. The 500 µs run is the contract exactly, so the device's origin is right;
+what varies is whether the *opening packet is delivered*. When it is not, exactly
+one packet is missing, with no drop counted on the device and no gap in the
+capture. That race is in the subscription path — peripheral stack, Windows, or
+`btleplug` — and is **not** root-caused, so
+`a_run_starts_its_clock_from_zero` tolerates one packet and says why. A capture on
+a second host, or a Linux BlueZ run, would say which side owns it.
+
+**Why it went unnoticed for so long.** Every other timing assertion measures
+*spacing*, and spacing is blind to the origin: a run beginning at 250 s is
+perfectly spaced, perfectly monotonic and perfectly jitter-free. It passed 24
+green tests. The transferable lesson is two-part — ask what an assertion cannot
+see, and ask whether a diagnostic can distinguish the thing it names from the
+thing upstream of it.
 
 **Related:** [`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) §8.
 

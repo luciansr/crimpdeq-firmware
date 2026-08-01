@@ -417,9 +417,10 @@ in [`docs/hardware/`](docs/hardware/README.md), plus
 ## Testing and flashing
 
 - [`ISSUES.md`](ISSUES.md) — **known defects**, one section each so any can be
-  raised upstream on its own. Read this before diagnosing odd behaviour: four of
-  today's symptoms are already written up with the capture that proves them, and
-  one disproved hypothesis is kept so it is not re-investigated.
+  raised upstream on its own. Read this before diagnosing odd behaviour: the
+  symptoms are written up with the capture that proves them, one disproved
+  hypothesis is kept so it is not re-investigated, and §3 is kept after being
+  fixed because the cause was nowhere near where the symptom pointed.
 - [`docs/flashing-xiao.md`](docs/flashing-xiao.md) — `espflash` vs `probe-rs` on a
   bare XIAO over USB-C, and how to turn `defmt` logging on.
 - [`docs/testing/nrf-connect.md`](docs/testing/nrf-connect.md) — driving the device
@@ -493,9 +494,9 @@ raised upstream on its own with its capture or failing test attached. Currently:
    click" actually is. An earlier connection-churn hypothesis was disproved by
    instrumenting the connection `select`; ISSUES.md records it as superseded so
    it is not re-investigated.
-3. **A run's timestamps do not start at zero** — **fixed**, root cause below.
-   ISSUES.md §3 still describes it as open with the cause unknown and needs
-   rewriting.
+3. **A run's timestamps do not start at zero** — **fixed**, root cause below;
+   ISSUES.md §3 carries the full account. Test-mode only: it was the mock's
+   pacer, and no production build could reach it.
 4. **The idle timeout runs while connected** — *behavioural*, and no longer
    reachable in a test-mode build (see below).
 
@@ -557,9 +558,8 @@ blind to the origin**: a run beginning at 250 s is perfectly spaced, monotonic
 and jitter-free. Worse, the drop counter *did* fire — it just blamed BLE, which
 was innocent. When adding timing coverage, ask what an assertion cannot see; when
 reading a diagnostic, ask whether it can distinguish the thing it names from the
-thing upstream of it. Background in
-[`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) §8, which
-predates the fix.
+thing upstream of it. The protocol-side view is in
+[`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) §8.
 
 ### Decisions waiting on the maintainer
 
