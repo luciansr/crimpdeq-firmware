@@ -70,7 +70,21 @@ cargo +nightly fmt --all -- --check
 # One board and one radio, hence --test-threads=1.
 cargo test -p crimpdeq-hil -- --ignored --test-threads=1
 CRIMPDEQ_HIL_CONFIG=decimate-4 cargo test -p crimpdeq-hil -- --ignored --test-threads=1
+
+# Every rate configuration, one command: builds, flashes and tests each in turn.
+# ~5 minutes per configuration, so ~25 minutes for all five.
+cargo run -p crimpdeq-hil --bin sweep
+cargo run -p crimpdeq-hil --bin sweep -- decimate-2 decimate-4   # just these two
+cargo run -p crimpdeq-hil --bin sweep -- --help                  # list them
 ```
+
+The sweep prints each test as it lands, writes a full log per configuration to
+`target/hil-logs/`, and ends with a table. It distinguishes **a configuration
+that failed** from **one that was never flashed** — `probe-rs` segfaults mid-flash
+often enough on this box that the first sweep reported 25 failures for firmware
+that never reached the board. A setup failure is retried once and reported as
+`NEVER FLASHED`; a real test failure is never retried, because a suite you re-run
+until it passes has stopped measuring anything.
 
 Three layers of test, and each catches what the others cannot:
 
@@ -477,8 +491,9 @@ sections and readiness timeout are device-specific); only its calibration lives 
 Branch `feat/test-mode-resampler`, 21 commits off `main` plus **uncommitted work**
 (the pacing fix below), **nothing pushed and no PR** — opening PRs is the
 maintainer's job, not an agent's. Host tests: 137 in `crates/core`, 21 in
-`crates/hil`. Hardware suite: **25 pass, 0 fail** at both `default` (80 → 80) and
-`fast` (1000 → 1000).
+`crates/hil`. Hardware suite: **25 pass, 0 fail** on four of the five
+configurations — `default` (80 → 80), `decimate-2` (320 → 160), `decimate-4`
+(1000 → 250) and `fast` (1000 → 1000). Only `decimate-25` is unrun.
 
 ### Open defects
 
@@ -597,6 +612,10 @@ Since then, across the rate ladder:
 
 - **80 → 80 (`default`).** The full HIL suite, 25 of 25 — the shipped shape, and
   the one third-party apps are written against.
+- **320 → 160 (`decimate-2`) and 1000 → 250 (`decimate-4`).** 25 of 25 each. These
+  are the first configurations with a ratio above 1 to run since the pacer change,
+  so they are what actually exercises the decimator's averaging path rather than
+  passing samples straight through.
 - **320 → 320 (native).** 320.00 Hz observed, spacing 3125.0 µs with a 3125..3125 µs
   range, zero jitter, zero gaps, zero malformed packets, and a 3 Hz tone recovered
   at 3.001 Hz / 20.000 kg.
@@ -619,13 +638,11 @@ Still unverifiable here, and worth saying plainly rather than assuming:
 These are *unrun checks and one open question*, not known failures. None is
 blocking, and none should be written up as passing until someone runs it.
 
-- **The decimating configurations.** `default` (80 → 80) and `fast` (1000 → 1000)
-  both pass the full suite, and 320 → 320 was checked by hand — but all three are
-  ratio 1. **No decimating config has been run since the pacer change**:
-  `decimate-2` (320 → 160), `decimate-4` (1000 → 250), `decimate-25` (1000 → 40).
-  `decimate-2` is what a real NAU7802 at 320 SPS would use, so it is the one worth
-  the time:
-  `CRIMPDEQ_HIL_CONFIG=decimate-2 cargo test -p crimpdeq-hil -- --ignored --test-threads=1`
+- **`decimate-25` (1000 → 40).** The last unrun configuration, and the one with
+  the largest ratio — 25 input samples averaged per reported sample is where an
+  accumulator overflow or a rounding bias would show first. Everything else in
+  the matrix is green:
+  `cargo run -p crimpdeq-hil --bin sweep -- decimate-25`
 - **Test mode refusing the idle deep sleep.** Circumstantially confirmed — a
   test-mode board sat over twenty minutes idle on USB where the old build
   stranded itself twice in one session — but the `TEST MODE: idle for … staying

@@ -41,6 +41,23 @@ Pick a different build with `CRIMPDEQ_HIL_CONFIG`:
 CRIMPDEQ_HIL_CONFIG=decimate-4 cargo test -p crimpdeq-hil -- --ignored --test-threads=1
 ```
 
+To run the whole matrix without babysitting it, `sweep` drives one `cargo test`
+process per configuration — separate processes because the suite resolves its
+configuration once per process, and there is one board to flash:
+
+```bash
+cargo run -p crimpdeq-hil --bin sweep                      # all five, ~25 min
+cargo run -p crimpdeq-hil --bin sweep -- decimate-2 fast   # just these
+cargo run -p crimpdeq-hil --bin sweep -- --help            # list configurations
+```
+
+It echoes each test as it lands, keeps a full log per configuration in
+`target/hil-logs/`, and ends with a table. The distinction it exists to draw is
+**failed** versus **never flashed**: `probe-rs` segfaults mid-flash often enough
+here that a crashed flash otherwise reports as 25 test failures against firmware
+that never reached the board. Setup failures are retried once and reported as
+`NEVER FLASHED`; failing tests are never retried.
+
 Other knobs:
 
 - `CRIMPDEQ_HIL_NO_FLASH=1` — test whatever is already flashed (skips build,
