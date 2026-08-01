@@ -477,7 +477,8 @@ sections and readiness timeout are device-specific); only its calibration lives 
 Branch `feat/test-mode-resampler`, 21 commits off `main` plus **uncommitted work**
 (the pacing fix below), **nothing pushed and no PR** — opening PRs is the
 maintainer's job, not an agent's. Host tests: 137 in `crates/core`, 21 in
-`crates/hil`. Hardware suite at `fast` (1000 → 1000): **25 pass, 0 fail**.
+`crates/hil`. Hardware suite: **25 pass, 0 fail** at both `default` (80 → 80) and
+`fast` (1000 → 1000).
 
 ### Open defects
 
@@ -592,8 +593,10 @@ Confirmed on a XIAO ESP32-C3 in test mode, including through the real
 [app.crimpdeq.com](https://app.crimpdeq.com/) client over Web Bluetooth: reported
 battery 4100 mV, firmware version, 81.0 Hz observed, 5 samples/packet, live plotting.
 
-Since then, at the top of the rate ladder:
+Since then, across the rate ladder:
 
+- **80 → 80 (`default`).** The full HIL suite, 25 of 25 — the shipped shape, and
+  the one third-party apps are written against.
 - **320 → 320 (native).** 320.00 Hz observed, spacing 3125.0 µs with a 3125..3125 µs
   range, zero jitter, zero gaps, zero malformed packets, and a 3 Hz tone recovered
   at 3.001 Hz / 20.000 kg.
@@ -616,18 +619,19 @@ Still unverifiable here, and worth saying plainly rather than assuming:
 These are *unrun checks and one open question*, not known failures. None is
 blocking, and none should be written up as passing until someone runs it.
 
-- **The rest of the HIL matrix.** The pacer fix was verified at 320 → 320 by hand
-  and at `fast` (1000 → 1000) by the full suite. **`default` (80 → 80) has not
-  been re-run since the change**, and neither have `decimate-2` (320 → 160),
-  `decimate-4` or `decimate-25`. `default` is the shipped shape and
-  `decimate-2` is what a real NAU7802 at 320 SPS would use, so those two are the
-  ones worth the time:
+- **The decimating configurations.** `default` (80 → 80) and `fast` (1000 → 1000)
+  both pass the full suite, and 320 → 320 was checked by hand — but all three are
+  ratio 1. **No decimating config has been run since the pacer change**:
+  `decimate-2` (320 → 160), `decimate-4` (1000 → 250), `decimate-25` (1000 → 40).
+  `decimate-2` is what a real NAU7802 at 320 SPS would use, so it is the one worth
+  the time:
   `CRIMPDEQ_HIL_CONFIG=decimate-2 cargo test -p crimpdeq-hil -- --ignored --test-threads=1`
-- **Test mode refusing the idle deep sleep.** The code path is straightforward
-  and both builds compile, but the `TEST MODE: idle for … staying awake` warning
-  has never been *observed*. Confirming it needs the board genuinely untouched
-  for over four minutes with RTT attached — connecting from an app does not
-  test it, because a connection is activity and activity resets the timer, so
+- **Test mode refusing the idle deep sleep.** Circumstantially confirmed — a
+  test-mode board sat over twenty minutes idle on USB where the old build
+  stranded itself twice in one session — but the `TEST MODE: idle for … staying
+  awake` warning itself has still not been *seen*. Catching it needs the board
+  genuinely untouched for over four minutes with RTT attached. Connecting from an
+  app does not test it: a connection is activity, activity resets the timer, and
   the old behaviour would look identical.
 - **The one-packet delivery race is not root-caused.** Roughly one run in four
   loses its opening notification, with no drop counted on the device. Whether
