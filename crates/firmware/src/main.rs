@@ -82,6 +82,7 @@ use crate::{
         RfdMode,
         SleepState,
         WeightMeasurementBatch,
+        now_ms,
     },
     rates::{
         ADC_RATE_HZ,
@@ -122,24 +123,11 @@ macro_rules! mk_static {
     }};
 }
 
-/// Static tracking the state of the device
-static DEVICE_STATE: Mutex<RefCell<DeviceState>> = Mutex::new(RefCell::new(DeviceState {
-    measurement_status: MeasurementTaskStatus::Disabled,
-    measurement_epoch: 0,
-    calibration_points: [(0.0, 0.0); MAX_CALIBRATION_POINTS],
-    calibration_point_count: 0,
-    battery_voltage: 4300,
-    last_activity_time_ms: 0,
-    ble_connected: false,
-    sleep_state: SleepState::Awake,
-    latest_load_kg: 0.0,
-    rfd_mode: None,
-    rfd_epoch: 0,
-    // Replaced at boot with the real identity; see `device_id` in `main`.
-    device_id: crimpdeq_core::progressor::PLACEHOLDER_DEVICE_ID,
-    #[cfg(feature = "test-mode")]
-    pending_test_command: None,
-}));
+/// Static tracking the state of the device.
+///
+/// The identity fields start as placeholders and are replaced at boot; see
+/// `device_id` in `main`.
+static DEVICE_STATE: Mutex<RefCell<DeviceState>> = Mutex::new(RefCell::new(DeviceState::new()));
 
 /// Factory-programmed 64-bit nRF device ID, shortened to the six bytes used by
 /// the Progressor protocol and by our static-random BLE address.
@@ -303,7 +291,12 @@ async fn main(spawner: Spawner) -> ! {
         .filter(|id| !crimpdeq_core::progressor::is_placeholder_device_id(id))
         .unwrap_or_else(nrf_device_id);
     critical_section::with(|cs| {
-        DEVICE_STATE.borrow_ref_mut(cs).device_id = device_id;
+        let mut state = DEVICE_STATE.borrow_ref_mut(cs);
+        state.device_id = device_id;
+        // The version is a build variable of *this* crate, so `crimpdeq-core`
+        // cannot read it with `env!`. Resolve it once, here, next to the
+        // identity it is reported alongside.
+        state.app_version = env!("DEVICE_VERSION_NUMBER").as_bytes();
     });
 
     let name_buffer = mk_static!(
@@ -654,8 +647,9 @@ async fn main(spawner: Spawner) -> ! {
     let channels = mk_static!(DataPointChannels, DataPointChannels::new());
 
     // Start inactivity tracking from boot so the device can auto-sleep if left unused.
+    let now = now_ms();
     critical_section::with(|cs| {
-        DEVICE_STATE.borrow_ref_mut(cs).on_ble_disconnected();
+        DEVICE_STATE.borrow_ref_mut(cs).on_ble_disconnected(now);
     });
 
     // Spawn tasks
@@ -740,8 +734,9 @@ async fn main(spawner: Spawner) -> ! {
         info!("BLE connection established");
         diag!("ble: connected");
         channels.clear();
+        let now = now_ms();
         critical_section::with(|cs| {
-            DEVICE_STATE.borrow_ref_mut(cs).on_ble_connected();
+            DEVICE_STATE.borrow_ref_mut(cs).on_ble_connected(now);
         });
 
         // Run until either task ends, then return to advertising.
@@ -770,10 +765,11 @@ async fn main(spawner: Spawner) -> ! {
         }
 
         channels.clear();
+        let now = now_ms();
         critical_section::with(|cs| {
             let mut state = DEVICE_STATE.borrow_ref_mut(cs);
-            state.stop_measurement();
-            state.on_ble_disconnected();
+            state.stop_measurement(now);
+            state.on_ble_disconnected(now);
             // Info, not debug: this pairs with "BLE connection
             // established" above, and the two together are how a
             // flapping link is diagnosed. Hiding the closing half
@@ -791,51 +787,39 @@ async fn main(spawner: Spawner) -> ! {
 #[cfg(feature = "status-led")]
 #[embassy_executor::task]
 async fn status_led_task(mut led: status_led::StatusLed<'static>) {
-    use crimpdeq_core::status::DeviceStatus;
-
-    /// Below this the battery is reported as low, in millivolts.
-    const LOW_BATTERY_MV: u32 = 3500;
+    use crimpdeq_core::status::{DeviceStatus, StatusSnapshot};
 
     let period = Duration::from_hz(status_led::REFRESH_HZ as u64);
     let mut was_sleeping = false;
 
     loop {
-        let (sleep_state, measurement_status, connected, battery_mv, load_kg) =
-            critical_section::with(|cs| {
-                let state = DEVICE_STATE.borrow_ref(cs);
-                (
-                    state.sleep_state,
-                    state.measurement_status,
-                    state.is_ble_connected(),
-                    state.battery_voltage,
-                    state.latest_load_kg,
-                )
-            });
-
-        // Blank the LED before deep sleep and leave it blanked. Power discipline:
-        // the LED's own controller still draws its quiescent current while VCC is
-        // connected, but nothing is emitted.
-        if sleep_state != SleepState::Awake {
-            if !was_sleeping {
-                led.off().await;
-                was_sleeping = true;
+        let snapshot = critical_section::with(|cs| {
+            let state = DEVICE_STATE.borrow_ref(cs);
+            StatusSnapshot {
+                sleeping: state.sleep_state != SleepState::Awake,
+                measuring: state.measurement_status == MeasurementTaskStatus::Enabled,
+                connected: state.is_ble_connected(),
+                battery_mv: state.battery_voltage,
+                load_kg: state.latest_load_kg,
             }
-            Timer::after(period).await;
-            continue;
+        });
+
+        match DeviceStatus::from_snapshot(snapshot) {
+            Some(status) => {
+                was_sleeping = false;
+                led.update(status).await;
+            }
+            // Blank the LED before deep sleep and leave it blanked. Power
+            // discipline: the LED's own controller still draws its quiescent
+            // current while VCC is connected, but nothing is emitted.
+            None => {
+                if !was_sleeping {
+                    led.off().await;
+                    was_sleeping = true;
+                }
+            }
         }
-        was_sleeping = false;
 
-        let status = if battery_mv < LOW_BATTERY_MV {
-            DeviceStatus::LowBattery
-        } else if measurement_status == MeasurementTaskStatus::Enabled {
-            DeviceStatus::Measuring { load_kg }
-        } else if connected {
-            DeviceStatus::Connected
-        } else {
-            DeviceStatus::Advertising
-        };
-
-        led.update(status).await;
         Timer::after(period).await;
     }
 }
@@ -845,13 +829,14 @@ async fn deep_sleep_task() {
     const IDLE_TIMEOUT_MS: u32 = 4 * 60 * 1000; // 4 minutes
 
     loop {
+        let now = now_ms();
         let (sleep_state, measurement_status, inactivity_ms, ble_connected) =
             critical_section::with(|cs| {
                 let state = DEVICE_STATE.borrow_ref(cs);
                 (
                     state.sleep_state,
                     state.measurement_status,
-                    state.get_inactivity_elapsed_ms(),
+                    state.get_inactivity_elapsed_ms(now),
                     state.is_ble_connected(),
                 )
             });
@@ -873,13 +858,16 @@ async fn deep_sleep_task() {
                         // costs a physical unplug. A client's explicit Shutdown
                         // is untouched and still sleeps.
                         #[cfg(feature = "test-mode")]
-                        critical_section::with(|cs| {
+                        {
                             warn!(
                                 "TEST MODE: idle for {:?} ms; staying awake instead of deep sleeping",
                                 inactivity_ms
                             );
-                            DEVICE_STATE.borrow_ref_mut(cs).record_activity();
-                        });
+                            let now = now_ms();
+                            critical_section::with(|cs| {
+                                DEVICE_STATE.borrow_ref_mut(cs).record_activity(now);
+                            });
+                        }
                         #[cfg(not(feature = "test-mode"))]
                         critical_section::with(|cs| {
                             DEVICE_STATE
@@ -892,11 +880,14 @@ async fn deep_sleep_task() {
             SleepState::Requested(reason) => {
                 debug!(
                     "Waiting for peripherals to power down before sleep: {:?}",
-                    reason
+                    defmt::Debug2Format(&reason)
                 );
             }
             SleepState::Ready(reason) => {
-                info!("Entering nRF System OFF: {:?}", reason);
+                info!(
+                    "Entering nRF System OFF: {:?}",
+                    defmt::Debug2Format(&reason)
+                );
                 storage::flush_pending().await;
                 Timer::after(Duration::from_millis(20)).await;
                 // `POWER` is the application's again, so System OFF is a plain
@@ -1094,7 +1085,10 @@ async fn measurement_task(
         match sleep_state {
             SleepState::Requested(reason) => {
                 if !sensor_powered_down {
-                    info!("Powering down sensor before deep sleep: {:?}", reason);
+                    info!(
+                        "Powering down sensor before deep sleep: {:?}",
+                        defmt::Debug2Format(&reason)
+                    );
                     measurement_buffer.clear();
                     if let Err(e) = load_cell.power_down().await {
                         error!("Failed to power down sensor: {:?}", defmt::Debug2Format(&e));
@@ -1414,13 +1408,17 @@ async fn gatt_events_task(
     };
 
     info!("Device disconnected: {:?}", defmt::Debug2Format(&reason));
+    let now = now_ms();
     critical_section::with(|cs| {
-        DEVICE_STATE.borrow_ref_mut(cs).stop_measurement();
+        DEVICE_STATE.borrow_ref_mut(cs).stop_measurement(now);
     });
 }
 
 /// Decode one Control Point write and queue whatever it should answer with.
 fn handle_control_write(cmd_data: &[u8], channels: &'static DataPointChannels) {
+    // Read the clock once, outside the critical section: this is the instant the
+    // write arrived, and every path below stamps activity with the same value.
+    let now = now_ms();
     let immediate_response = match cmd_data.first().copied() {
         Some(op_code_byte) => match ControlOpCode::from_byte(op_code_byte) {
             Some(op_code) => {
@@ -1431,14 +1429,14 @@ fn handle_control_write(cmd_data: &[u8], channels: &'static DataPointChannels) {
                 critical_section::with(|cs| {
                     let mut device_state = DEVICE_STATE.borrow_ref_mut(cs);
                     if op_code.counts_as_activity() {
-                        device_state.record_activity();
+                        device_state.record_activity(now);
                     }
                     progressor::process(op_code, cmd_data, &mut device_state)
                 })
             }
             None => {
                 critical_section::with(|cs| {
-                    DEVICE_STATE.borrow_ref_mut(cs).record_activity();
+                    DEVICE_STATE.borrow_ref_mut(cs).record_activity(now);
                 });
                 warn!("Ignoring unsupported OpCode: {:#x}", op_code_byte);
                 None
@@ -1446,7 +1444,7 @@ fn handle_control_write(cmd_data: &[u8], channels: &'static DataPointChannels) {
         },
         None => {
             critical_section::with(|cs| {
-                DEVICE_STATE.borrow_ref_mut(cs).record_activity();
+                DEVICE_STATE.borrow_ref_mut(cs).record_activity(now);
             });
             warn!("Control Point write with empty payload");
             None

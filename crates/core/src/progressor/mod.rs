@@ -10,6 +10,8 @@
 //!
 //! [Tindeq API documentation]: https://tindeq.com/progressor_api/
 
+pub mod state;
+
 #[cfg(feature = "test-mode")]
 use crate::sensor::waveform::{Waveform, WaveformConfig};
 

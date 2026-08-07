@@ -70,6 +70,29 @@ pub enum DeviceStatus {
     Fault,
 }
 
+/// Below this the battery is reported as low, in millivolts.
+pub const LOW_BATTERY_MV: u32 = 3500;
+
+/// What the indicator needs to know about the device, and nothing more.
+///
+/// Deliberately plain `bool`s rather than the firmware's `SleepState` and
+/// `MeasurementTaskStatus`: the status module is behind its own cargo feature,
+/// and making it name types from `progressor::state` would tie the two together
+/// for no gain. The caller does the one-line translation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StatusSnapshot {
+    /// Deep sleep has been requested or entered.
+    pub sleeping: bool,
+    /// A measurement run is in progress.
+    pub measuring: bool,
+    /// A central is connected.
+    pub connected: bool,
+    /// Last battery reading, in millivolts.
+    pub battery_mv: u32,
+    /// Most recently reported load, in kilograms.
+    pub load_kg: f32,
+}
+
 /// The load, in kilograms, that maps to full-scale red while measuring.
 pub const FULL_SCALE_KG: f32 = 100.0;
 
@@ -91,6 +114,40 @@ pub const TEST_MODE_COLOR: Rgb = Rgb::new(255, 0, 255);
 pub const PHASE_STEPS: u16 = 256;
 
 impl DeviceStatus {
+    /// What the indicator should show for a device in this condition.
+    ///
+    /// `None` means **blank the indicator and leave it blanked** — the device is
+    /// going to sleep, and an LED is the one peripheral whose job ends before
+    /// the CPU's does. That is why this returns an `Option` rather than an
+    /// `Off` variant: "off" is not a status the device is in, it is the absence
+    /// of any indication, and the caller has to stop refreshing rather than keep
+    /// pushing a black frame at it.
+    ///
+    /// The order below is a priority, and the low battery sitting at the top of
+    /// it is the point: a flat pack is the one condition worth interrupting
+    /// every other display for, because it is the only one the user can act on.
+    ///
+    /// [`DeviceStatus::Booting`] and [`DeviceStatus::Fault`] are never returned.
+    /// Booting is over by the time anything has a snapshot to hand, and nothing
+    /// yet records a fault in the device state — when something does, it belongs
+    /// here, above the battery.
+    pub fn from_snapshot(snapshot: StatusSnapshot) -> Option<DeviceStatus> {
+        if snapshot.sleeping {
+            return None;
+        }
+        Some(if snapshot.battery_mv < LOW_BATTERY_MV {
+            DeviceStatus::LowBattery
+        } else if snapshot.measuring {
+            DeviceStatus::Measuring {
+                load_kg: snapshot.load_kg,
+            }
+        } else if snapshot.connected {
+            DeviceStatus::Connected
+        } else {
+            DeviceStatus::Advertising
+        })
+    }
+
     /// The colour to display at animation `phase` (0..[`PHASE_STEPS`]).
     ///
     /// `phase` is supplied by the caller's refresh loop rather than read from a
@@ -199,6 +256,153 @@ fn scale_to_255(load_kg: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A healthy, awake, idle, disconnected device.
+    fn awake() -> StatusSnapshot {
+        StatusSnapshot {
+            sleeping: false,
+            measuring: false,
+            connected: false,
+            battery_mv: 4_100,
+            load_kg: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_sleeping_device_shows_nothing_at_all() {
+        // Not a black frame — no frame. The refresh loop has to stop, which is
+        // also why "off" and "stranded in deep sleep" look identical.
+        assert_eq!(
+            DeviceStatus::from_snapshot(StatusSnapshot {
+                sleeping: true,
+                ..awake()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn sleep_outranks_every_other_condition() {
+        assert_eq!(
+            DeviceStatus::from_snapshot(StatusSnapshot {
+                sleeping: true,
+                measuring: true,
+                connected: true,
+                battery_mv: 3_000,
+                load_kg: 40.0,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn the_four_operational_conditions_map_to_their_own_state() {
+        assert_eq!(
+            DeviceStatus::from_snapshot(awake()),
+            Some(DeviceStatus::Advertising)
+        );
+        assert_eq!(
+            DeviceStatus::from_snapshot(StatusSnapshot {
+                connected: true,
+                ..awake()
+            }),
+            Some(DeviceStatus::Connected)
+        );
+        assert_eq!(
+            DeviceStatus::from_snapshot(StatusSnapshot {
+                connected: true,
+                measuring: true,
+                load_kg: 31.5,
+                ..awake()
+            }),
+            Some(DeviceStatus::Measuring { load_kg: 31.5 })
+        );
+        assert_eq!(
+            DeviceStatus::from_snapshot(StatusSnapshot {
+                battery_mv: LOW_BATTERY_MV - 1,
+                ..awake()
+            }),
+            Some(DeviceStatus::LowBattery)
+        );
+    }
+
+    #[test]
+    fn advertising_and_connected_stay_distinguishable() {
+        // The LED is a diagnostic instrument, and these are the two states you
+        // most need to tell apart when a link is flapping. An earlier build
+        // forced both to the same colour in test mode and made a repeatedly
+        // dropping connection look exactly like an idle device.
+        let advertising = DeviceStatus::from_snapshot(awake()).unwrap();
+        let connected = DeviceStatus::from_snapshot(StatusSnapshot {
+            connected: true,
+            ..awake()
+        })
+        .unwrap();
+        assert_ne!(advertising, connected);
+        let differs =
+            (0..PHASE_STEPS).any(|phase| advertising.color(phase) != connected.color(phase));
+        assert!(differs, "the two states must not render identically");
+    }
+
+    #[test]
+    fn a_low_battery_is_shown_even_mid_measurement() {
+        // A flat pack is the only condition here the user can actually act on,
+        // so it outranks the display they are looking at.
+        let status = DeviceStatus::from_snapshot(StatusSnapshot {
+            measuring: true,
+            connected: true,
+            battery_mv: 3_200,
+            load_kg: 55.0,
+            sleeping: false,
+        });
+        assert_eq!(status, Some(DeviceStatus::LowBattery));
+    }
+
+    #[test]
+    fn the_low_battery_threshold_is_exclusive_at_the_boundary() {
+        assert_eq!(
+            DeviceStatus::from_snapshot(StatusSnapshot {
+                battery_mv: LOW_BATTERY_MV,
+                ..awake()
+            }),
+            Some(DeviceStatus::Advertising),
+            "exactly at the threshold is not yet low"
+        );
+    }
+
+    #[test]
+    fn the_low_battery_threshold_sits_above_the_cells_cliff() {
+        // A single-cell LiPo falls off a cliff below ~3.3 V, so the warning has
+        // to arrive with usable charge left — and below the ~3.7 V nominal, or
+        // it would fire on a healthy pack.
+        assert!((3_400..3_700).contains(&LOW_BATTERY_MV));
+    }
+
+    #[test]
+    fn measuring_reports_whatever_load_it_was_given() {
+        for load in [-12.0f32, 0.0, 45.0, 250.0] {
+            let status = DeviceStatus::from_snapshot(StatusSnapshot {
+                measuring: true,
+                load_kg: load,
+                ..awake()
+            });
+            assert_eq!(status, Some(DeviceStatus::Measuring { load_kg: load }));
+        }
+    }
+
+    #[test]
+    fn measuring_while_disconnected_still_reads_as_measuring() {
+        // The run outlives the link by a moment on a disconnect, and showing
+        // "advertising" during it would flicker.
+        assert_eq!(
+            DeviceStatus::from_snapshot(StatusSnapshot {
+                measuring: true,
+                connected: false,
+                ..awake()
+            }),
+            Some(DeviceStatus::Measuring { load_kg: 0.0 })
+        );
+    }
 
     #[test]
     fn scaling_dims_every_channel_proportionally() {

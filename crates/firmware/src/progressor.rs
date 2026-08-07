@@ -1,24 +1,53 @@
 //! Progressor device state and the GATT-facing data point.
 //!
-//! The wire format itself — opcode decoding and response encoding — lives in
-//! [`crimpdeq_core::progressor`], where it is host-tested. What stays here is
-//! what genuinely needs this environment: [`DataPoint`], which has to be a local
-//! type because it implements TrouBLE's [`AsGatt`]/[`FromGatt`]; the device-state
-//! machine, which reads the hardware clock; and the `defmt` logging.
+//! The wire format — opcode decoding and response encoding — and the
+//! device-state machine both live in [`crimpdeq_core::progressor`], where they
+//! are host-tested. What stays here is what genuinely needs this environment:
+//! [`DataPoint`], which has to be a local type because it implements TrouBLE's
+//! [`AsGatt`]/[`FromGatt`]; the two BLE notification queues; the hardware clock;
+//! and the `defmt` logging.
 //!
 //! See the [Tindeq API documentation] for the protocol itself.
 //!
 //! [Tindeq API documentation]: https://tindeq.com/progressor_api/
 
-pub use crimpdeq_core::progressor::{ControlOpCode, WEIGHT_MEASUREMENT_SIZE};
-use crimpdeq_core::progressor::{DEVICE_ID_SIZE, HEADER_SIZE, Response, parse_calibration_weight};
-use defmt::{Format, error, info};
+pub use crimpdeq_core::progressor::{
+    ControlOpCode,
+    WEIGHT_MEASUREMENT_SIZE,
+    state::{
+        CalibrationPoint,
+        DeviceState,
+        MAX_CALIBRATION_POINTS,
+        MeasurementTaskStatus,
+        RfdMode,
+        SleepReason,
+        SleepState,
+    },
+};
+use crimpdeq_core::progressor::{
+    HEADER_SIZE,
+    Response,
+    state::{Outcome, Rejection},
+};
+use defmt::{Format, error};
 use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
 use embassy_time::Instant;
 use trouble_host::types::gatt_traits::{AsGatt, FromGatt, FromGattError};
 
 use crate::rates::DATA_POINT_QUEUE_DEPTH;
+
+/// Milliseconds since boot, as [`DeviceState`] counts them.
+///
+/// The device state used to read this itself, and that one call was the only
+/// thing keeping the whole state machine out of the host test suite. It is a
+/// parameter there now, and this is the firmware's answer to it.
+///
+/// Truncating to `u32` gives ~49 days before the counter wraps; every elapsed
+/// time is computed with `wrapping_sub`, so the wrap is a non-event.
+pub fn now_ms() -> u32 {
+    Instant::now().as_millis() as u32
+}
 
 /// Depth of the control-response queue, in notifications.
 ///
@@ -116,335 +145,30 @@ pub const CONTROL_POINT_MAX_PAYLOAD_SIZE: usize = 10;
 /// Batch of weight measurements sent in a single BLE packet.
 pub type WeightMeasurementBatch = arrayvec::ArrayVec<(f32, u32), SAMPLES_PER_PACKET>;
 
-/// Maximum number of calibration points to store
-pub const MAX_CALIBRATION_POINTS: usize = 20;
-
-/// Calibration point storing raw value and known weight
-pub type CalibrationPoint = (f32, f32);
-
-/// Status of the weight measurement task
-#[derive(Copy, Debug, Clone, PartialEq)]
-pub enum MeasurementTaskStatus {
-    /// Measurements are enabled
-    Enabled,
-    /// Measurements are disabled
-    Disabled,
-    /// Device is in calibration mode with target weight
-    Calibration(f32),
-    /// Taring the scale (used in ClimbHarder App)
-    Tare,
-    /// Restores default calibration values
-    DefaultCalibration,
-    /// Get the calibration values
-    GetCalibration,
-}
-
-/// Reason why the device is transitioning to sleep.
-#[derive(Copy, Clone, Debug, PartialEq, Format)]
-pub enum SleepReason {
-    /// No user or BLE activity has been observed for too long.
-    IdleTimeout,
-    /// The mobile app explicitly requested device shutdown.
-    ShutdownCommand,
-}
-
-/// Sleep transition state.
-#[derive(Copy, Clone, Debug, PartialEq, Format)]
-pub enum SleepState {
-    /// Device is fully awake.
-    Awake,
-    /// Deep sleep has been requested and peripherals are shutting down.
-    Requested(SleepReason),
-    /// Peripherals are powered down and deep sleep can be entered.
-    Ready(SleepReason),
-}
-
-/// Which peak-RFD command is running.
+/// Act on a decoded control-point command, and log what core cannot.
 ///
-/// A single measurement reports one peak and stops; a series keeps reporting a
-/// peak per attempt until measurement is stopped.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Format)]
-pub enum RfdMode {
-    /// One peak, answered by response `0x02`.
-    Single,
-    /// Repeated peaks, each answered by response `0x03`.
-    Series,
-}
-
-/// Device state management
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeviceState {
-    /// Measurement status
-    pub measurement_status: MeasurementTaskStatus,
-    /// Monotonic counter bumped each time a measurement starts.
-    ///
-    /// The measurement task watches this so it knows to reset the resampler,
-    /// which is what makes reported timestamps start from zero on every run.
-    pub measurement_epoch: u32,
-    /// Calibration points (raw value, weight)
-    pub calibration_points: [CalibrationPoint; MAX_CALIBRATION_POINTS],
-    /// Number of calibration points currently stored
-    pub calibration_point_count: usize,
-    /// Battery voltage in millivolts
-    pub battery_voltage: u32,
-    /// Timestamp of the last user-visible activity.
-    pub last_activity_time_ms: u32,
-    /// Whether BLE is currently connected.
-    pub ble_connected: bool,
-    /// Current sleep transition state.
-    pub sleep_state: SleepState,
-    /// Most recently reported load, in kilograms — drives the status LED.
-    pub latest_load_kg: f32,
-    /// The peak-RFD mode currently requested, if any.
-    pub rfd_mode: Option<RfdMode>,
-    /// Bumped when a peak-RFD measurement is requested, so the measurement task
-    /// can tell a new request from the one it is already running.
-    pub rfd_epoch: u32,
-    /// This device's Progressor ID.
-    ///
-    /// Resolved once at boot: the `DEVICE_ID` build variable when it holds a real
-    /// serial, otherwise the chip's own FICR device ID. Held here rather than read
-    /// from `env!` at the point of use so the advertised name and the reported ID
-    /// cannot disagree — they are formatted from this one value.
-    pub device_id: [u8; DEVICE_ID_SIZE],
-    /// A test-mode command waiting for the measurement task to apply it.
-    #[cfg(feature = "test-mode")]
-    pub pending_test_command: Option<crimpdeq_core::progressor::TestCommand>,
-}
-
-impl Default for DeviceState {
-    fn default() -> Self {
-        Self {
-            measurement_status: MeasurementTaskStatus::Disabled,
-            measurement_epoch: 0,
-            calibration_points: [(0.0, 0.0); MAX_CALIBRATION_POINTS],
-            calibration_point_count: 0,
-            battery_voltage: 4300,
-            last_activity_time_ms: 0,
-            ble_connected: false,
-            sleep_state: SleepState::Awake,
-            latest_load_kg: 0.0,
-            rfd_mode: None,
-            rfd_epoch: 0,
-            device_id: crimpdeq_core::progressor::PLACEHOLDER_DEVICE_ID,
-            #[cfg(feature = "test-mode")]
-            pending_test_command: None,
-        }
-    }
-}
-
-impl DeviceState {
-    fn now_ms() -> u32 {
-        Instant::now().as_millis() as u32
-    }
-
-    fn cancel_idle_sleep_request(&mut self) {
-        match self.sleep_state {
-            SleepState::Requested(SleepReason::IdleTimeout)
-            | SleepState::Ready(SleepReason::IdleTimeout) => {
-                self.sleep_state = SleepState::Awake;
-            }
-            SleepState::Awake | SleepState::Requested(_) | SleepState::Ready(_) => {}
-        }
-    }
-
-    /// Record user-visible activity so idle sleep can be postponed.
-    pub fn record_activity(&mut self) {
-        self.cancel_idle_sleep_request();
-        self.last_activity_time_ms = Self::now_ms();
-    }
-
-    /// Start a measurement.
-    ///
-    /// Bumping the epoch tells the measurement task to reset the resampler, so
-    /// the first reported sample of every run is stamped from zero.
-    pub fn start_measurement(&mut self) {
-        self.record_activity();
-        self.measurement_epoch = self.measurement_epoch.wrapping_add(1);
-        self.measurement_status = MeasurementTaskStatus::Enabled;
-    }
-
-    /// Stop the current measurement
-    pub fn stop_measurement(&mut self) {
-        self.record_activity();
-        self.measurement_status = MeasurementTaskStatus::Disabled;
-        // A peak-RFD run rides on the measurement path, so stopping measurement
-        // ends it too; leaving it armed would restart it on the next unrelated
-        // StartMeasurement.
-        self.rfd_mode = None;
-    }
-
-    /// Start taring process
-    pub fn tare(&mut self) {
-        self.record_activity();
-        self.measurement_status = MeasurementTaskStatus::Tare;
-    }
-
-    /// Set calibration mode with the given weight
-    pub fn calibrate(&mut self, weight: f32) {
-        self.record_activity();
-        self.measurement_status = MeasurementTaskStatus::Calibration(weight);
-    }
-
-    /// Request the stored calibration values.
-    pub fn get_calibration(&mut self) {
-        self.record_activity();
-        self.measurement_status = MeasurementTaskStatus::GetCalibration;
-    }
-
-    /// Reset to default calibration
-    pub fn reset_calibration(&mut self) {
-        self.record_activity();
-        self.measurement_status = MeasurementTaskStatus::DefaultCalibration;
-    }
-
-    /// Mark BLE as connected.
-    pub fn on_ble_connected(&mut self) {
-        self.ble_connected = true;
-        self.record_activity();
-    }
-
-    /// Mark BLE as disconnected.
-    pub fn on_ble_disconnected(&mut self) {
-        self.ble_connected = false;
-        self.record_activity();
-    }
-
-    /// Returns true when BLE is currently connected.
-    pub fn is_ble_connected(&self) -> bool {
-        self.ble_connected
-    }
-
-    /// Get elapsed inactivity time in milliseconds.
-    pub fn get_inactivity_elapsed_ms(&self) -> u32 {
-        Self::now_ms().wrapping_sub(self.last_activity_time_ms)
-    }
-
-    /// Request deep sleep. The measurement task will power down peripherals first.
-    pub fn request_sleep(&mut self, reason: SleepReason) {
-        if self.sleep_state == SleepState::Awake {
-            self.measurement_status = MeasurementTaskStatus::Disabled;
-            self.sleep_state = SleepState::Requested(reason);
-        }
-    }
-
-    /// Begin a peak-RFD measurement.
-    ///
-    /// RFD rides on the ordinary measurement path rather than a second
-    /// acquisition mode: the samples it needs are the ones already being taken,
-    /// so starting one also starts measuring.
-    pub fn start_rfd(&mut self, mode: RfdMode) {
-        self.rfd_mode = Some(mode);
-        self.rfd_epoch = self.rfd_epoch.wrapping_add(1);
-        self.start_measurement();
-    }
-
-    /// Stop any peak-RFD measurement.
-    pub fn stop_rfd(&mut self) {
-        self.rfd_mode = None;
-    }
-
-    /// Mark that peripherals are powered down and deep sleep can start.
-    pub fn mark_sleep_ready(&mut self) {
-        if let SleepState::Requested(reason) = self.sleep_state {
-            self.sleep_state = SleepState::Ready(reason);
-        }
-    }
-}
-
-/// Act on a decoded control-point command.
-///
-/// Returns an immediate response when the command requires one; commands that
-/// need the sensor are handed to the measurement task through [`DeviceState`].
+/// The decision-making itself is [`crimpdeq_core::progressor::state::process`],
+/// which is pure and host-tested. This wrapper supplies the clock, turns a
+/// response into a notification-ready [`DataPoint`], and reports a malformed
+/// payload — the one thing worth saying out loud, because a command that is
+/// silently ignored looks to the client exactly like one that did nothing.
 pub fn process(
     op_code: ControlOpCode,
     data: &[u8],
     device_state: &mut DeviceState,
 ) -> Option<DataPoint> {
-    match op_code {
-        ControlOpCode::TareScale => {
-            device_state.tare();
+    match crimpdeq_core::progressor::state::process(op_code, data, now_ms(), device_state) {
+        Outcome::Handled => None,
+        Outcome::Respond(response) => Some(DataPoint::from_response(response)),
+        Outcome::Rejected(Rejection::CalibrationWeight) => {
+            error!("AddCalibrationPoint: invalid payload");
             None
         }
-        ControlOpCode::StartMeasurement => {
-            device_state.start_measurement();
-            None
-        }
-        ControlOpCode::StopMeasurement => {
-            device_state.stop_measurement();
-            None
-        }
-        ControlOpCode::GetAppVersion => {
-            let response = Response::AppVersion(env!("DEVICE_VERSION_NUMBER").as_bytes());
-            info!("AppVersion requested");
-            Some(DataPoint::from_response(response))
-        }
-        ControlOpCode::GetProgressorId => {
-            info!("ProgressorId requested");
-            Some(DataPoint::from_response(Response::ProgressorId(
-                device_state.device_id,
-            )))
-        }
-        ControlOpCode::GetCalibration => {
-            info!("GetCalibration requested");
-            device_state.get_calibration();
-            None
-        }
-        ControlOpCode::AddCalibrationPoint => {
-            let Some(weight) = parse_calibration_weight(data) else {
-                error!("AddCalibrationPoint: invalid payload");
-                return None;
-            };
-            device_state.calibrate(weight);
-            info!("AddCalibrationPoint at {} kg", weight);
-            None
-        }
-        ControlOpCode::DefaultCalibration => {
-            device_state.reset_calibration();
-            None
-        }
-        ControlOpCode::SampleBattery => {
-            let voltage = device_state.battery_voltage;
-            info!("SampleBattery: {} mV", voltage);
-            Some(DataPoint::from_response(Response::SampleBatteryVoltage(
-                voltage,
-            )))
-        }
-        ControlOpCode::Shutdown => {
-            info!("Shutdown command received");
-            device_state.request_sleep(SleepReason::ShutdownCommand);
-            None
-        }
-        // Test mode needs the sensor, which the measurement task owns, so the
-        // command is queued rather than handled here.
         #[cfg(feature = "test-mode")]
-        ControlOpCode::TestMode => {
-            match crimpdeq_core::progressor::TestCommand::parse(data) {
-                Some(command) => {
-                    info!("Test-mode command queued");
-                    device_state.pending_test_command = Some(command);
-                }
-                None => error!("Test-mode command: invalid payload"),
-            }
+        Outcome::Rejected(Rejection::TestCommand) => {
+            error!("Test-mode command: invalid payload");
             None
         }
-        // Currently unimplemented operations
-        ControlOpCode::StartPeakRfdMeasurement => {
-            info!("StartPeakRfdMeasurement requested");
-            device_state.start_rfd(RfdMode::Single);
-            None
-        }
-        ControlOpCode::StartPeakRfdMeasurementSeries => {
-            info!("StartPeakRfdMeasurementSeries requested");
-            device_state.start_rfd(RfdMode::Series);
-            None
-        }
-        // Still accepted and ignored. `SaveCalibration` is genuinely redundant
-        // here — points are persisted when they are applied — and no error store
-        // exists for the other two to read or clear.
-        ControlOpCode::SaveCalibration
-        | ControlOpCode::ClearErrorInformation
-        | ControlOpCode::GetErrorInformation => None,
     }
 }
 

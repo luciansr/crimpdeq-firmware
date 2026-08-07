@@ -10,6 +10,7 @@
 pub mod battery;
 pub mod calibration;
 pub mod progressor;
+pub mod rates;
 pub mod resample;
 pub mod rfd;
 pub mod sensor;

@@ -20,21 +20,18 @@
 //! every build behaves exactly as it did before the resampler existed. The
 //! default build (HX711) resolves to 80 Hz, which is what the real Tindeq
 //! Progressor reports at and what its apps expect.
+//!
+//! # What is here and what is not
+//!
+//! This module resolves **which** rates a build runs at, from cargo features.
+//! It is the only place both numbers are visible, so the cross-rate
+//! `compile_error!` guards below live here too. The arithmetic they feed —
+//! packet sizing, queue depth, the divisibility test — is
+//! [`crimpdeq_core::rates`], where it is host-tested against every rate at once
+//! rather than only the one being compiled.
 
-/// Largest number of samples that still fits one ATT notification.
-///
-/// A conservative 185-byte MTU (what iOS negotiates) leaves 182 bytes of ATT
-/// payload; 22 samples at 8 bytes plus the 2-byte data-point header is 178, so
-/// nothing has to be fragmented across L2CAP.
-pub const MAX_SAMPLES_PER_PACKET: usize = 22;
-
-/// Target notification rate, in packets per second.
-///
-/// Packing `report_rate / 16` samples keeps end-to-end latency near 62.5 ms
-/// across the whole rate range while the radio still wakes only ~16 times a
-/// second. Faster report rates therefore pack more per packet rather than
-/// waking the radio more often — until the ATT limit above caps them.
-const TARGET_PACKETS_PER_SECOND: u32 = 16;
+use crimpdeq_core::rates;
+pub use crimpdeq_core::rates::MAX_SAMPLES_PER_PACKET;
 
 // ---------------------------------------------------------------------------
 // ADC acquisition rate — determined by the selected sensor and its rate feature.
@@ -376,95 +373,34 @@ compile_error!(
 /// ADC rate is added without a matching message — the arithmetic still fails the
 /// build rather than silently resampling to something fractional.
 const _: () = assert!(
-    ADC_RATE_HZ.is_multiple_of(REPORT_RATE_HZ),
+    rates::divides_exactly(ADC_RATE_HZ, REPORT_RATE_HZ),
     "the report rate must divide the ADC rate exactly (integer ratio only)"
 );
 
 // ---------------------------------------------------------------------------
-// Derived quantities.
+// Derived quantities. The arithmetic is `crimpdeq_core::rates`; what is fixed
+// here is only which rates it is applied to.
 // ---------------------------------------------------------------------------
 
 /// Input samples averaged into each reported sample.
-pub const DECIMATION_RATIO: u32 = ADC_RATE_HZ / REPORT_RATE_HZ;
+pub const DECIMATION_RATIO: u32 = rates::decimation_ratio(ADC_RATE_HZ, REPORT_RATE_HZ);
 
 /// Number of samples packed into each BLE weight-measurement notification.
-///
-/// Derived from the **report** rate, not the ADC rate: what has to fit inside an
-/// ATT notification is the data actually being sent.
-pub const SAMPLES_PER_PACKET: usize = samples_per_packet(REPORT_RATE_HZ);
-
-/// Samples per packet for a report rate, clamped to a sane, ATT-safe range.
-const fn samples_per_packet(report_rate_hz: u32) -> usize {
-    let target = report_rate_hz / TARGET_PACKETS_PER_SECOND;
-    if target < 1 {
-        1
-    } else if target > MAX_SAMPLES_PER_PACKET as u32 {
-        MAX_SAMPLES_PER_PACKET
-    } else {
-        target as usize
-    }
-}
+pub const SAMPLES_PER_PACKET: usize = rates::samples_per_packet(REPORT_RATE_HZ);
 
 /// Whether one report period is a whole number of microseconds.
-///
-/// Timestamps stay drift-free either way — the decimator derives them with exact
-/// rational arithmetic — but when this is `false` consecutive stamps are not
-/// evenly spaced to the microsecond, so the firmware logs it at startup.
-pub const REPORT_PERIOD_IS_WHOLE_US: bool = 1_000_000u32.is_multiple_of(REPORT_RATE_HZ);
+pub const REPORT_PERIOD_IS_WHOLE_US: bool = rates::report_period_is_whole_us(REPORT_RATE_HZ);
 
 /// Nominal notification rate, in packets per second, for startup logging.
-pub const PACKETS_PER_SECOND: u32 = REPORT_RATE_HZ / SAMPLES_PER_PACKET as u32;
-
-/// How much wall-clock backlog the data-point queue is sized to absorb.
-///
-/// The queue exists to ride out transient link stalls — a phone starting a scan,
-/// a Wi-Fi coexistence burst — not to store history. Half a second covers those
-/// while staying under the point where the added latency is worse than the gap
-/// it prevents: BLE cannot re-send what it never lost, so a packet released late
-/// is plotted behind newer data rather than recovered.
-const QUEUE_BUFFER_MS: u32 = 500;
+pub const PACKETS_PER_SECOND: u32 = rates::packets_per_second(REPORT_RATE_HZ);
 
 /// Depth of the data-point queue, in notifications.
-///
-/// Derived from the packet rate rather than fixed, because a fixed packet count
-/// buys wildly different amounts of time: eight packets is 500 ms at 80 Hz but
-/// only 176 ms at 1000 Hz, which is short enough that ordinary link transients
-/// start costing samples. Sizing by time makes every build equally tolerant.
-pub const DATA_POINT_QUEUE_DEPTH: usize = queue_depth(REPORT_RATE_HZ);
+pub const DATA_POINT_QUEUE_DEPTH: usize = rates::queue_depth(REPORT_RATE_HZ);
 
-/// Packets needed to cover [`QUEUE_BUFFER_MS`] at a report rate, rounded up.
-///
-/// Computed from the report rate directly rather than from [`PACKETS_PER_SECOND`],
-/// whose integer division truncates (1000 Hz reports 45 packets/s, not 45.45) and
-/// would quietly under-size the queue.
-const fn queue_depth(report_rate_hz: u32) -> usize {
-    let numerator = report_rate_hz * QUEUE_BUFFER_MS;
-    let denominator = samples_per_packet(report_rate_hz) as u32 * 1000;
-    numerator.div_ceil(denominator) as usize
-}
-
-// Every existing configuration must keep the packet size it shipped with, so
-// adopting the resampler cannot change any build's on-air behaviour.
-const _: () = assert!(samples_per_packet(80) == 5, "80 Hz must still pack 5");
-const _: () = assert!(samples_per_packet(90) == 5, "90 Hz must still pack 5");
-const _: () = assert!(samples_per_packet(320) == 20, "320 Hz must still pack 20");
-const _: () = assert!(samples_per_packet(330) == 20, "330 Hz must pack 20");
-const _: () = assert!(samples_per_packet(1000) == 22, "1000 Hz must still pack 22");
-// And no rate may ever exceed what one ATT notification holds.
+// The sizing rules themselves are pinned by host tests in `crimpdeq_core::rates`,
+// which check every rate at once. These two are the part a test cannot reach:
+// they hold for the configuration actually being compiled, so a rate pair that
+// slipped past both the guards above and the core tests still fails here.
 const _: () = assert!(SAMPLES_PER_PACKET <= MAX_SAMPLES_PER_PACKET);
 const _: () = assert!(SAMPLES_PER_PACKET >= 1);
-
-// The default build must keep the depth it shipped with, and every rate must land
-// somewhere sane: deep enough to be worth having, shallow enough that the static
-// allocation stays in the low kilobytes (23 x 178 bytes at 1000 Hz).
-const _: () = assert!(queue_depth(80) == 8, "80 Hz must still queue 8 packets");
-const _: () = assert!(queue_depth(40) == 10);
-const _: () = assert!(queue_depth(90) == 9);
-const _: () = assert!(queue_depth(125) == 9);
-const _: () = assert!(queue_depth(160) == 8);
-const _: () = assert!(queue_depth(250) == 9);
-const _: () = assert!(queue_depth(320) == 8);
-const _: () = assert!(queue_depth(330) == 9);
-const _: () = assert!(queue_depth(500) == 12);
-const _: () = assert!(queue_depth(1000) == 23);
 const _: () = assert!(DATA_POINT_QUEUE_DEPTH >= 8 && DATA_POINT_QUEUE_DEPTH <= 32);
