@@ -973,9 +973,16 @@ async fn handle_command<D: Driver<'static>>(
         Timer::after(Duration::from_millis(50)).await;
         enter_factory_dfu();
     } else if command.eq_ignore_ascii_case(b"clear") {
-        write_line(class, b"CLEAR: dropping retained panic, resetting").await?;
+        write_line(class, b"CLEAR: dropping retained failure, resetting").await?;
         Timer::after(Duration::from_millis(50)).await;
         clear_crash();
+        // Also mark the boot complete. `clear` used to drop only the panic
+        // flag, which meant it could not clear a *hang*: `begin_boot` sets
+        // BOOT_IN_PROGRESS on every boot and nothing but `boot_completed`
+        // clears it, so a board that hung entered safe mode, stayed in safe
+        // mode — where boot never completes by design — and `clear` reset it
+        // straight back into safe mode forever. The only escape was a reflash.
+        boot_completed();
         cortex_m::peripheral::SCB::sys_reset();
     } else if command.eq_ignore_ascii_case(b"reset") {
         write_line(class, b"RESET: resetting").await?;

@@ -1,6 +1,6 @@
 # XIAO nRF52840 port handoff
 
-Last updated: 2026-08-07
+Last updated: 2026-08-07 (second session)
 
 ## Goal
 
@@ -29,6 +29,17 @@ cargo run -p crimpdeq-hil --bin crimpdeq-hil -- --scan-timeout 30 scan
 Both probes are kept. They are cheap to re-run, they self-recover to the
 bootloader, and they are the only reason this question got a real answer instead
 of another hypothesis.
+
+**Re-confirmed on the shipping dependency set.** That first result was against
+`trouble-host` 0.2.4 / `embassy-nrf` 0.6, and probes rot: after the version bump
+below, `trouble-probe` no longer even compiled, so its green tick had quietly
+stopped meaning anything. It has been rebuilt against `trouble-host` 0.7 /
+`embassy-nrf` 0.11 / `nrf-sdc` 0.4 and **advertises as `ProbeTrouble` at
+`C0:1E:E1:0B:DE:C0`**, with MPSL, the HFCLK handover, the SDC build, the host
+build and `advertise()` all reported individually over its own console.
+
+If you change a dependency, re-run the probe. A stale probe is worse than none:
+it answers a question nobody asked any more.
 
 ### Why the SoftDevice path failed
 
@@ -66,6 +77,58 @@ the pip wheel — DLL only, no headers — so every build died on nrfxlib's firs
 ARM 32-bit EABI. `crates/firmware/.cargo/config.toml` points `CPATH` and
 `LIBCLANG_PATH` at them, so it is now a plain `cargo build` with no environment
 setup. There is no system clang on this machine and none is needed.
+
+## The dependency set, and three traps in it
+
+Versions come from TrouBLE's own
+[`examples/nrf52/Cargo.toml`](https://github.com/embassy-rs/trouble/blob/main/examples/nrf52/Cargo.toml):
+`trouble-host` 0.7, `bt-hci` 0.9, `embassy-nrf` 0.11, `embassy-executor` 0.10,
+`embassy-time` 0.5, `embassy-sync` 0.8, with `nrf-mpsl` 0.3 / `nrf-sdc` 0.4
+declared as crates.io versions and redirected by `[patch.crates-io]` in the
+workspace root to `alexmoon/nrf-sdc` rev `abe49d22`. Do not bump one alone:
+`trouble-host` and `nrf-sdc` must agree on `bt-hci`, and both must agree with
+`embassy-nrf` on `embassy-sync`.
+
+**1. A Windows-only symlink, which cost most of a session.**
+`nrf-sdc-sys/third_party` is a *symlink* to `../nrf-mpsl-sys/third_party` — the
+latter is where Nordic's headers and `libsoftdevice_controller_*.a` actually
+live. Git on Windows checks symlinks out as ordinary 27-byte text files unless
+Developer Mode is on and `core.symlinks=true` (neither is, on this box), so
+bindgen reports `NotExist(".../sdc_soc.h")` while the payload sits intact one
+directory over. This reads exactly like "the git dependency does not package
+Nordic's binaries", which is what it was mistaken for. It is not. Replace the
+file with a junction, which needs no privileges:
+
+```
+cd %USERPROFILE%\.cargo\git\checkouts\nrf-sdc-*\abe49d2\nrf-sdc-sys
+del third_party
+mklink /J third_party ..\nrf-mpsl-sys\third_party
+```
+
+Linux and macOS check the symlink out correctly and need nothing. WSL would also
+fix it, and is still the wrong trade: WSL2 has no Bluetooth stack, so the HIL
+suite cannot run there at all, and USB needs `usbipd-win` re-attaching on every
+DFU re-enumeration — which is exactly the button-free flow this port exists to
+keep.
+
+**2. `nrf-sdc` needs `multirole`, not `peripheral`.** Crimpdeq is only ever a
+peripheral, but `trouble-host`'s control runner calls `LeCreateConnCancel`,
+`LeSetScanEnable` and `LeSetExtAdvEnable` unconditionally, and only
+`libsoftdevice_controller_multirole.a` defines all three. `peripheral` compiles
+cleanly and then fails at link with three undefined symbols. Upstream spells the
+same thing `["peripheral", "central"]`. It costs ~25 KB of image and changes no
+behaviour — roles are chosen at runtime by the `Builder` in `src/ble.rs`.
+
+**3. One embassy, or the board panics at boot.** Keeping `embassy-nrf` 0.6
+alongside the rest dragged in a second `embassy-executor` (0.8) and
+`embassy-time` (0.4). The image built, flashed, and then panicked with `Found
+waker not created by the Embassy executor`. After any dependency change, check:
+
+```bash
+cargo tree --target thumbv7em-none-eabihf -e normal | grep -E "embassy-|heapless|bt-hci"
+```
+
+Exactly one version of each, or fix it before flashing.
 
 ## Observing and flashing the board
 
@@ -120,6 +183,22 @@ interrupts, no working application.
 is why `usb_diag::arm_boot_watchdog` starts it from the RC first, without
 waiting. An earlier version armed the watchdog with no clock and was decorative.
 
+**Order the console before the thing you are diagnosing.** The firmware starts
+USB *after* MPSL, because MPSL stops HFXO whenever the radio is idle. That is
+right for the firmware and wrong for a probe: a failure inside MPSL init resets,
+fails identically on the next boot, and never reaches a console at all.
+`trouble_probe.rs` therefore calls `usb_diag::start_hfxo()` to run the crystal by
+hand, brings the console up first, and only then hands the clock request over
+with `hold_hfclk_for_usb(mpsl)`.
+
+**`clear` could not clear a hang, and that was a trap with no exit.** It called
+`clear_crash()`, which drops only the *panic* flag. `begin_boot` sets
+`BOOT_IN_PROGRESS` on every boot and nothing but `boot_completed()` clears it —
+and safe mode never completes a boot, by design. So a board that *hung* entered
+safe mode, and `clear` reset it straight back into safe mode, forever; the only
+escape was a reflash. `clear` now calls `boot_completed()` too. If you see a
+board stuck in safe mode across repeated `clear`s, this is the shape of it.
+
 **And it stops being a rescue once MPSL is up.** `trouble-probe` arms a 90 s
 watchdog and never feeds it, yet was still advertising many minutes later; the
 board never returned to the bootloader. Whatever the mechanism — MPSL owns
@@ -172,21 +251,60 @@ Now:
 
 - `crates/core`: 138 host tests pass. Untouched by the BLE change — it has no
   BLE dependency.
-- `crates/hil`: 23 host tests pass, 25 hardware tests ignored.
-- `trouble-probe` builds, flashes and advertises on hardware.
-- The main firmware still targets `nrf-softdevice` and does **not** work.
+- `crates/hil`: 25 hardware tests ignored, host tests and clippy clean.
+- The firmware is ported to TrouBLE, builds, links (203,820 bytes, 26% of the
+  application region), flashes and **boots**. Its BLE identity is right:
+  `Progressor_7222`, version 2.0.4, `adc=80Hz report=80Hz ratio=1
+  samples/packet=5`.
+- `trouble-probe` **advertises on the shipping dependency set** — see above.
+- The firmware does **not** finish booting. Details below.
 
-### In progress: porting the firmware to TrouBLE
+### The firmware's remaining failure
 
-Three files, and nothing below them:
+It reaches `Stage::UsbStarted` (`main.rs:399`) and stops; the 30 s watchdog
+fires. No panic is retained, so it is a hang, not a panic.
 
-- `ble.rs` — Progressor GATT service and advertising, from
-  `nrf_softdevice::gatt_service` to `trouble_host`'s `#[gatt_server]`.
-- `main.rs` — MPSL + SDC + TrouBLE stack in place of `Softdevice::enable`; the
-  connection loop becomes `advertise` → `accept` → attribute server.
-- `storage.rs` — this one gets *simpler*. It currently keeps a RAM shadow and an
-  async task purely because S140 arbitrates NVMC. With no SoftDevice,
-  `embassy_nrf::nvmc::Nvmc` is usable directly and the shadow can go.
+**BLE bring-up is not the cause, and this is now established twice over.**
+`set_stage` is plain overwrite, so a recorded `UsbStarted` means the
+`SoftdeviceEnabling` and `SoftdeviceEnabled` checkpoints either side of
+`init_controller` (`main.rs:334` and `:357`) had already run. Independently, the
+probe brings up exactly the same MPSL → SDC → host → advertise chain and
+succeeds. What is left is the region between `UsbStarted` and `GattRegistered`
+(`main.rs:479`), and everything spawned after it.
+
+**Two known gaps in the instrument, to fix before diagnosing further:**
+
+- **The `Stage` enum's numbers no longer match the boot order.** USB moved after
+  BLE init but kept its old value, so the sequence now runs 1, 2, **4, 5, 3**, 6,
+  7, 8 — and `describe()` reports stage 3 as *"after starting USB, before
+  enabling the SoftDevice"*, which is false. That string cost this session an
+  hour of chasing BLE init. Renumber it and fix the descriptions first.
+- **Two uninstrumented gaps.** Exactly one call runs in a normal boot that safe
+  mode never reaches (`wait_for_host`), and four task spawns sit between
+  `GattRegistered` and `Advertising` with no checkpoint between them. `CLAUDE.md`
+  already records that a task looping without a yielding `await` starves the
+  cooperative executor silently — that is a live candidate here, and checkpoints
+  would settle it rather than leaving it a hypothesis.
+
+**Reading the journal after a hang needs care.** A watchdog reset lands in the
+bootloader because `GPREGRET` is already set, so the *application never runs to
+record the boot that failed* and the journal is one cycle stale. That misled this
+session once. Prefer the console on the following boot.
+
+### Connectable advertisements must put Flags first
+
+`Advertisement::is_valid` rejects a connectable advertisement whose first AD
+structure is not `Flags` with `BR_EDR_NOT_SUPPORTED` set, and `advertise()` then
+returns `BleHost(InvalidValue)`. Upstream's `ble_advertise` example puts the name
+first — legal only because that example is *non-connectable*, which `is_valid`
+waves through. Copying its order into a connectable advertisement is what made
+the rebuilt probe fail on its last step. `ble.rs::advertising_data` already has
+the correct order; the firmware was never affected.
+
+A related trap when scanning: `Advertisement::NonconnectableScannableUndirected`
+with `AdvertisementParameters` goes out as **extended** advertising, which a
+Windows host does not reliably report. A silent scan there says nothing about
+whether the stack works. Keep probes connectable and legacy.
 
 ## Working with this board
 
@@ -198,14 +316,40 @@ Three files, and nothing below them:
 - A board answering neither a port scan nor a BLE scan is hung, not broken.
   Double-tap reset exposes the bootloader; the UF2 volume mounts as
   `XIAO-SENSE`.
-- Only one crate may provide the `critical-section` implementation per image,
-  which is why `trouble-probe` is built with `--bin trouble-probe` rather than
-  alongside the `nrf-softdevice`-based firmware.
+- Only one crate may provide the `critical-section` implementation per image.
+  `nrf-mpsl` supplies it for the firmware and for `trouble-probe`; `sd-probe`
+  pulls `nrf-softdevice`, which supplies its own, so **`sd-probe` must be built
+  alone**.
+- **`nrfutil` exits 0 after a Python traceback.** Reproduced directly: a
+  `PermissionError` on the output path, then `EXIT=0`, and the tool went on to
+  "upload" a package that was never written. `flash` now judges both steps by
+  evidence — the package must exist, and the upload transcript must not contain a
+  traceback — rather than by exit code. If you add another `nrfutil` call, do the
+  same. Capturing output rather than inheriting stdio also fixed a repeatable
+  `0xc0000005` in `genpkg` that only happened when its stdout was a pipe.
+- Build the probe with its console, or it cannot tell you anything:
+
+```bash
+cargo run -p crimpdeq-hil --bin flash -- --bin trouble-probe \
+    --features board-xiao-nrf52840,trouble-probe,usb-diag
+cargo run -p crimpdeq-hil --bin monitor -- --send clear --seconds 90
+```
 
 ## What is still unverified
 
 - Everything above the BLE link on nRF52840: the Progressor protocol, the
   resample chain, calibration flash, both RGB LEDs, battery scaling, system-off.
-- The `usb-diag` console under TrouBLE. Its failures were SoftDevice-specific
-  and may simply disappear, but that has not been observed.
+  None of it has run, because the firmware does not finish booting.
+- The firmware's own advertising and GATT server. The *stack* underneath them is
+  proven by the probe; the firmware's use of it is not.
 - Every physical ADC path. No load cell or converter is attached.
+
+Verified this session, so do not re-litigate:
+
+- The `usb-diag` console works under TrouBLE — live lines, retained panics with
+  file and line, safe mode, and `dfu`/`clear`/`reset`. It is the instrument that
+  found everything above.
+- MPSL, the HFCLK handover, the SDC build, the TrouBLE host build and
+  `advertise()` all succeed on `trouble-host` 0.7 / `embassy-nrf` 0.11 /
+  `nrf-sdc` 0.4, confirmed both by the probe's own step-by-step console output
+  and by a BLE scan seeing `C0:1E:E1:0B:DE:C0=ProbeTrouble`.
