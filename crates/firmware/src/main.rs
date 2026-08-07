@@ -3,7 +3,13 @@
 
 use core::cell::RefCell;
 
-use crimpdeq_core::{progressor::Response, resample::Decimator, sensor::LoadCell};
+use crimpdeq_core::{
+    platform::{Clock, Indicator, PacketSink, StateCell},
+    progressor::Response,
+    resample::Decimator,
+    sensor::LoadCell,
+    status::{DeviceStatus, StatusSnapshot},
+};
 use critical_section::Mutex;
 use defmt::{debug, error, info, warn};
 use defmt_rtt as _;
@@ -74,7 +80,6 @@ use crate::{
     progressor::{
         CalibrationPoint,
         ControlOpCode,
-        DataPoint,
         DataPointChannels,
         DeviceState,
         MAX_CALIBRATION_POINTS,
@@ -82,7 +87,6 @@ use crate::{
         RfdMode,
         SleepState,
         WeightMeasurementBatch,
-        now_ms,
     },
     rates::{
         ADC_RATE_HZ,
@@ -98,6 +102,7 @@ pub mod ble;
 pub mod board;
 #[cfg(feature = "sensor-hx711")]
 pub mod hx711;
+pub mod platform;
 pub mod progressor;
 pub mod rates;
 pub mod sensor;
@@ -128,6 +133,17 @@ macro_rules! mk_static {
 /// The identity fields start as placeholders and are replaced at boot; see
 /// `device_id` in `main`.
 static DEVICE_STATE: Mutex<RefCell<DeviceState>> = Mutex::new(RefCell::new(DeviceState::new()));
+
+/// The shared device state, as a [`StateCell`] port.
+///
+/// Zero-sized — the state is the static above — so this is a name for the port,
+/// not a handle with anything in it. Everything below goes through it rather
+/// than touching `DEVICE_STATE` directly, which is what makes these loops
+/// movable into `crimpdeq-core` in the next step.
+const STATE: platform::SharedState = platform::SharedState;
+
+/// The board clock, as a [`Clock`] port.
+const CLOCK: platform::BoardClock = platform::BoardClock;
 
 /// Factory-programmed 64-bit nRF device ID, shortened to the six bytes used by
 /// the Progressor protocol and by our static-random BLE address.
@@ -290,8 +306,7 @@ async fn main(spawner: Spawner) -> ! {
     let device_id = crimpdeq_core::progressor::parse_device_id(env!("DEVICE_ID"))
         .filter(|id| !crimpdeq_core::progressor::is_placeholder_device_id(id))
         .unwrap_or_else(nrf_device_id);
-    critical_section::with(|cs| {
-        let mut state = DEVICE_STATE.borrow_ref_mut(cs);
+    STATE.with_mut(|state| {
         state.device_id = device_id;
         // The version is a build variable of *this* crate, so `crimpdeq-core`
         // cannot read it with `env!`. Resolve it once, here, next to the
@@ -647,9 +662,9 @@ async fn main(spawner: Spawner) -> ! {
     let channels = mk_static!(DataPointChannels, DataPointChannels::new());
 
     // Start inactivity tracking from boot so the device can auto-sleep if left unused.
-    let now = now_ms();
-    critical_section::with(|cs| {
-        DEVICE_STATE.borrow_ref_mut(cs).on_ble_disconnected(now);
+    let now = CLOCK.now_ms();
+    STATE.with_mut(|state| {
+        state.on_ble_disconnected(now);
     });
 
     // Spawn tasks
@@ -664,14 +679,17 @@ async fn main(spawner: Spawner) -> ! {
     usb_diag::set_stage(usb_diag::Stage::TasksSpawned);
     diag!("boot: measurement, battery and sleep tasks spawned");
 
-    // The optional status display drives both the external D6 addressable LED
-    // and the XIAO's built-in RGB LED.
+    // Build whatever this board indicates status with. The two arms are the
+    // only `#[cfg]` the indicator still needs, and they are here rather than in
+    // the loop because *which* device exists is the board's business — the
+    // startup RGB also has to be released before `StatusLed` can claim the same
+    // three pins, which is not something a policy loop should know about.
     #[cfg(feature = "status-led")]
-    {
+    let indicator = {
         drop(startup_red);
         drop(startup_green);
         drop(startup_blue);
-        let status_led = status_led::StatusLed::new(
+        status_led::StatusLed::new(
             peripherals.PWM0,
             board::status_led_data_pin!(peripherals),
             peripherals.PWM1,
@@ -679,10 +697,13 @@ async fn main(spawner: Spawner) -> ! {
             board::status_led_green_pin!(peripherals),
             board::status_led_blue_pin!(peripherals),
             cfg!(feature = "test-mode"),
-        );
-        spawner.spawn(status_led_task(status_led).unwrap());
-        diag!("boot: status LED task started");
-    }
+        )
+    };
+    #[cfg(not(feature = "status-led"))]
+    let indicator = crimpdeq_core::platform::NoIndicator;
+
+    spawner.spawn(indicator_task(indicator).unwrap());
+    diag!("boot: indicator task started");
     usb_diag::set_stage(usb_diag::Stage::LedStarted);
 
     // Initialization is complete: disarm hang detection so the next reset boots
@@ -734,9 +755,9 @@ async fn main(spawner: Spawner) -> ! {
         info!("BLE connection established");
         diag!("ble: connected");
         channels.clear();
-        let now = now_ms();
-        critical_section::with(|cs| {
-            DEVICE_STATE.borrow_ref_mut(cs).on_ble_connected(now);
+        let now = CLOCK.now_ms();
+        STATE.with_mut(|state| {
+            state.on_ble_connected(now);
         });
 
         // Run until either task ends, then return to advertising.
@@ -765,9 +786,8 @@ async fn main(spawner: Spawner) -> ! {
         }
 
         channels.clear();
-        let now = now_ms();
-        critical_section::with(|cs| {
-            let mut state = DEVICE_STATE.borrow_ref_mut(cs);
+        let now = CLOCK.now_ms();
+        STATE.with_mut(|state| {
             state.stop_measurement(now);
             state.on_ble_disconnected(now);
             // Info, not debug: this pairs with "BLE connection
@@ -780,42 +800,62 @@ async fn main(spawner: Spawner) -> ! {
     }
 }
 
-/// Drive the addressable status LED from the shared device state.
+/// Drive the status display from the shared device state.
 ///
-/// Reads state rather than being pushed to, so no other task has to know the
-/// LED exists — and a build without `status-led` compiles it away entirely.
-#[cfg(feature = "status-led")]
+/// Reads state rather than being pushed to, so no other task has to know an
+/// indicator exists. Written against the [`Indicator`] port and the
+/// [`StateCell`] port, so the only thing this loop knows about the board is that
+/// it has one of each — a build with no LED runs the same code against
+/// `NoIndicator`.
 #[embassy_executor::task]
-async fn status_led_task(mut led: status_led::StatusLed<'static>) {
-    use crimpdeq_core::status::{DeviceStatus, StatusSnapshot};
+async fn indicator_task(indicator: BoardIndicator) -> ! {
+    indicator_loop(indicator, STATE).await
+}
 
-    let period = Duration::from_hz(status_led::REFRESH_HZ as u64);
-    let mut was_sleeping = false;
+/// Whatever this board shows status on.
+///
+/// `#[embassy_executor::task]` needs a concrete type, so the choice is made
+/// once here instead of at every call site. A build with no LED gets
+/// [`NoIndicator`], which is zero-sized and whose methods are empty — the task
+/// still runs, at one wakeup a second against a chip whose radio wakes far more
+/// often than that, and the linker drops everything it would have called.
+///
+/// [`NoIndicator`]: crimpdeq_core::platform::NoIndicator
+#[cfg(feature = "status-led")]
+type BoardIndicator = status_led::StatusLed<'static>;
+#[cfg(not(feature = "status-led"))]
+type BoardIndicator = crimpdeq_core::platform::NoIndicator;
+
+/// The indicator policy, one step per refresh.
+///
+/// Generic over both ports and free of every `#[cfg]` the LED used to need.
+/// This is the shape [`crimpdeq_core::app`] will take in the next step; it is
+/// written that way now so moving it is a relocation rather than a rewrite.
+async fn indicator_loop<I: Indicator, S: StateCell>(mut indicator: I, state: S) -> ! {
+    let period = Duration::from_hz(indicator.refresh_hz() as u64);
+    let mut was_blanked = false;
 
     loop {
-        let snapshot = critical_section::with(|cs| {
-            let state = DEVICE_STATE.borrow_ref(cs);
-            StatusSnapshot {
-                sleeping: state.sleep_state != SleepState::Awake,
-                measuring: state.measurement_status == MeasurementTaskStatus::Enabled,
-                connected: state.is_ble_connected(),
-                battery_mv: state.battery_voltage,
-                load_kg: state.latest_load_kg,
-            }
+        let snapshot = state.with(|state| StatusSnapshot {
+            sleeping: state.sleep_state != SleepState::Awake,
+            measuring: state.measurement_status == MeasurementTaskStatus::Enabled,
+            connected: state.is_ble_connected(),
+            battery_mv: state.battery_voltage,
+            load_kg: state.latest_load_kg,
         });
 
         match DeviceStatus::from_snapshot(snapshot) {
             Some(status) => {
-                was_sleeping = false;
-                led.update(status).await;
+                was_blanked = false;
+                indicator.show(status).await;
             }
-            // Blank the LED before deep sleep and leave it blanked. Power
-            // discipline: the LED's own controller still draws its quiescent
-            // current while VCC is connected, but nothing is emitted.
+            // Blank before deep sleep and leave it blanked. Power discipline:
+            // the LED's own controller still draws its quiescent current while
+            // VCC is connected, but nothing is emitted.
             None => {
-                if !was_sleeping {
-                    led.off().await;
-                    was_sleeping = true;
+                if !was_blanked {
+                    indicator.off().await;
+                    was_blanked = true;
                 }
             }
         }
@@ -829,17 +869,15 @@ async fn deep_sleep_task() {
     const IDLE_TIMEOUT_MS: u32 = 4 * 60 * 1000; // 4 minutes
 
     loop {
-        let now = now_ms();
-        let (sleep_state, measurement_status, inactivity_ms, ble_connected) =
-            critical_section::with(|cs| {
-                let state = DEVICE_STATE.borrow_ref(cs);
-                (
-                    state.sleep_state,
-                    state.measurement_status,
-                    state.get_inactivity_elapsed_ms(now),
-                    state.is_ble_connected(),
-                )
-            });
+        let now = CLOCK.now_ms();
+        let (sleep_state, measurement_status, inactivity_ms, ble_connected) = STATE.with(|state| {
+            (
+                state.sleep_state,
+                state.measurement_status,
+                state.get_inactivity_elapsed_ms(now),
+                state.is_ble_connected(),
+            )
+        });
 
         match sleep_state {
             SleepState::Awake => {
@@ -863,16 +901,14 @@ async fn deep_sleep_task() {
                                 "TEST MODE: idle for {:?} ms; staying awake instead of deep sleeping",
                                 inactivity_ms
                             );
-                            let now = now_ms();
-                            critical_section::with(|cs| {
-                                DEVICE_STATE.borrow_ref_mut(cs).record_activity(now);
+                            let now = CLOCK.now_ms();
+                            STATE.with_mut(|state| {
+                                state.record_activity(now);
                             });
                         }
                         #[cfg(not(feature = "test-mode"))]
-                        critical_section::with(|cs| {
-                            DEVICE_STATE
-                                .borrow_ref_mut(cs)
-                                .request_sleep(SleepReason::IdleTimeout);
+                        STATE.with_mut(|state| {
+                            state.request_sleep(SleepReason::IdleTimeout);
                         });
                     }
                 }
@@ -951,8 +987,7 @@ async fn battery_voltage_task(
         info!("Battery voltage: {:?}", battery_voltage_mv);
 
         // Update device state
-        critical_section::with(|cs| {
-            let mut state = DEVICE_STATE.borrow_ref_mut(cs);
+        STATE.with_mut(|state| {
             state.battery_voltage = battery_voltage_mv;
         });
 
@@ -963,9 +998,7 @@ async fn battery_voltage_task(
         // is requested afterwards so it has a chance to leave.
         if low_battery.update(battery_voltage_mv) {
             error!("Battery empty at {} mV; warning", battery_voltage_mv);
-            DataPoint::from_response(Response::LowPowerWarning)
-                .send(channels)
-                .await;
+            channels.send_response(Response::LowPowerWarning).await;
 
             // A test-mode build has a simulated load cell, which means it is on a
             // bench, which means the divider input is very likely floating rather
@@ -975,10 +1008,8 @@ async fn battery_voltage_task(
             {
                 // Let the notification task drain before the device sleeps.
                 Timer::after(Duration::from_millis(500)).await;
-                critical_section::with(|cs| {
-                    DEVICE_STATE
-                        .borrow_ref_mut(cs)
-                        .request_sleep(SleepReason::ShutdownCommand);
+                STATE.with_mut(|state| {
+                    state.request_sleep(SleepReason::ShutdownCommand);
                 });
             }
         }
@@ -1024,8 +1055,7 @@ async fn measurement_task(
 
     loop {
         // Get current device state
-        let (sleep_state, status, epoch, rfd_mode, rfd_epoch) = critical_section::with(|cs| {
-            let state = DEVICE_STATE.borrow_ref(cs);
+        let (sleep_state, status, epoch, rfd_mode, rfd_epoch) = STATE.with(|state| {
             (
                 state.sleep_state,
                 state.measurement_status,
@@ -1066,9 +1096,7 @@ async fn measurement_task(
 
         #[cfg(feature = "test-mode")]
         {
-            let pending = critical_section::with(|cs| {
-                DEVICE_STATE.borrow_ref_mut(cs).pending_test_command.take()
-            });
+            let pending = STATE.with_mut(|state| state.pending_test_command.take());
             if let Some(command) = pending {
                 apply_test_command(command, &mut load_cell, channels).await;
             }
@@ -1094,8 +1122,8 @@ async fn measurement_task(
                         error!("Failed to power down sensor: {:?}", defmt::Debug2Format(&e));
                     }
                     sensor_powered_down = true;
-                    critical_section::with(|cs| {
-                        DEVICE_STATE.borrow_ref_mut(cs).mark_sleep_ready();
+                    STATE.with_mut(|state| {
+                        state.mark_sleep_ready();
                     });
                 }
                 Timer::after(Duration::from_millis(20)).await;
@@ -1112,9 +1140,8 @@ async fn measurement_task(
             MeasurementTaskStatus::Disabled => {
                 // Flush whatever partial batch the last run left behind.
                 if !measurement_buffer.is_empty() {
-                    let packet = DataPoint::weight_measurement(&measurement_buffer);
+                    channels.try_send_measurement(&measurement_buffer);
                     measurement_buffer.clear();
-                    packet.try_send_measurement(channels);
                 }
             }
             MeasurementTaskStatus::Tare => {
@@ -1123,8 +1150,7 @@ async fn measurement_task(
                     error!("Tare failed: {:?}", defmt::Debug2Format(&e));
                 }
 
-                critical_section::with(|cs| {
-                    let mut state = DEVICE_STATE.borrow_ref_mut(cs);
+                STATE.with_mut(|state| {
                     state.measurement_status = MeasurementTaskStatus::Disabled;
                 });
             }
@@ -1150,8 +1176,8 @@ async fn measurement_task(
                 };
                 let weight = load_cell.to_kg(output.raw);
 
-                critical_section::with(|cs| {
-                    DEVICE_STATE.borrow_ref_mut(cs).latest_load_kg = weight;
+                STATE.with_mut(|state| {
+                    state.latest_load_kg = weight;
                 });
 
                 // Peak RFD rides along: the samples are already here, so it
@@ -1175,14 +1201,14 @@ async fn measurement_task(
                                 Response::RfdPeakSeries(peak.kg_per_second, peak.timestamp_us)
                             }
                         };
-                        DataPoint::from_response(response).send(channels).await;
+                        channels.send_response(response).await;
 
                         rfd.reset();
                         if mode == RfdMode::Single {
                             // One peak, then done — a series keeps going until
                             // the client stops measuring.
-                            critical_section::with(|cs| {
-                                DEVICE_STATE.borrow_ref_mut(cs).stop_rfd();
+                            STATE.with_mut(|state| {
+                                state.stop_rfd();
                             });
                         }
                     }
@@ -1190,21 +1216,19 @@ async fn measurement_task(
 
                 measurement_buffer.push((weight, output.timestamp_us));
                 if measurement_buffer.is_full() {
-                    let packet = DataPoint::weight_measurement(&measurement_buffer);
-                    measurement_buffer.clear();
                     // Never await here: blocking would stall acquisition and
                     // silently time-compress the reported waveform.
-                    if packet.try_send_measurement(channels) {
+                    if channels.try_send_measurement(&measurement_buffer) {
                         dropped_packets = dropped_packets.saturating_add(1);
                     }
+                    measurement_buffer.clear();
                 }
             }
             MeasurementTaskStatus::Calibration(weight) => {
                 if !weight.is_finite() || weight < 0.0 {
                     error!("Ignoring invalid calibration weight: {}", weight);
-                    critical_section::with(|cs| {
-                        DEVICE_STATE.borrow_ref_mut(cs).measurement_status =
-                            MeasurementTaskStatus::Disabled;
+                    STATE.with_mut(|state| {
+                        state.measurement_status = MeasurementTaskStatus::Disabled;
                     });
                     continue;
                 }
@@ -1214,9 +1238,8 @@ async fn measurement_task(
                     Ok(calibration_point) => calibration_point,
                     Err(e) => {
                         error!("Calibration sampling failed: {:?}", defmt::Debug2Format(&e));
-                        critical_section::with(|cs| {
-                            DEVICE_STATE.borrow_ref_mut(cs).measurement_status =
-                                MeasurementTaskStatus::Disabled;
+                        STATE.with_mut(|state| {
+                            state.measurement_status = MeasurementTaskStatus::Disabled;
                         });
                         continue;
                     }
@@ -1226,15 +1249,13 @@ async fn measurement_task(
                         "Ignoring invalid calibration raw point: {}",
                         calibration_point
                     );
-                    critical_section::with(|cs| {
-                        DEVICE_STATE.borrow_ref_mut(cs).measurement_status =
-                            MeasurementTaskStatus::Disabled;
+                    STATE.with_mut(|state| {
+                        state.measurement_status = MeasurementTaskStatus::Disabled;
                     });
                     continue;
                 }
 
-                let (calibration_points, calibration_point_count) = critical_section::with(|cs| {
-                    let mut state = DEVICE_STATE.borrow_ref_mut(cs);
+                let (calibration_points, calibration_point_count) = STATE.with_mut(|state| {
                     let new_point: CalibrationPoint = (calibration_point, weight);
                     if state.calibration_point_count < MAX_CALIBRATION_POINTS {
                         let index = state.calibration_point_count;
@@ -1276,8 +1297,7 @@ async fn measurement_task(
                     notify_calibration_factor(channels, load_cell.current_calibration_factor())
                         .await;
                 }
-                critical_section::with(|cs| {
-                    let mut state = DEVICE_STATE.borrow_ref_mut(cs);
+                STATE.with_mut(|state| {
                     state.calibration_point_count = 0;
                     state.measurement_status = MeasurementTaskStatus::Disabled;
                 });
@@ -1285,8 +1305,8 @@ async fn measurement_task(
             MeasurementTaskStatus::GetCalibration => {
                 match load_cell.get_calibration_factor() {
                     Ok(factor) => {
-                        DataPoint::from_response(Response::CalibrationFactor(factor))
-                            .send(channels)
+                        channels
+                            .send_response(Response::CalibrationFactor(factor))
                             .await;
                     }
                     Err(e) => {
@@ -1297,8 +1317,7 @@ async fn measurement_task(
                     }
                 }
 
-                let (calibration_points, calibration_point_count) = critical_section::with(|cs| {
-                    let mut state = DEVICE_STATE.borrow_ref_mut(cs);
+                let (calibration_points, calibration_point_count) = STATE.with_mut(|state| {
                     state.measurement_status = MeasurementTaskStatus::Disabled;
                     (state.calibration_points, state.calibration_point_count)
                 });
@@ -1342,8 +1361,8 @@ async fn apply_test_command(
             REPORT_RATE_HZ,
             SAMPLES_PER_PACKET as u8,
         );
-        DataPoint::from_response(Response::TestModeConfig(report))
-            .send(channels)
+        channels
+            .send_response(Response::TestModeConfig(report))
             .await;
         return;
     }
@@ -1361,16 +1380,16 @@ async fn notify_calibration_points(
 ) {
     for (raw_value, weight) in calibration_points {
         debug!("Notifying calibration point: {:?}", (raw_value, weight));
-        DataPoint::from_response(Response::CalibrationPoint(*raw_value, *weight))
-            .send(channels)
+        channels
+            .send_response(Response::CalibrationPoint(*raw_value, *weight))
             .await;
     }
 }
 
 async fn notify_calibration_factor(channels: &'static DataPointChannels, calibration_factor: f32) {
     debug!("Notifying calibration factor: {:?}", calibration_factor);
-    DataPoint::from_response(Response::CalibrationFactor(calibration_factor))
-        .send(channels)
+    channels
+        .send_response(Response::CalibrationFactor(calibration_factor))
         .await;
 }
 
@@ -1408,9 +1427,9 @@ async fn gatt_events_task(
     };
 
     info!("Device disconnected: {:?}", defmt::Debug2Format(&reason));
-    let now = now_ms();
-    critical_section::with(|cs| {
-        DEVICE_STATE.borrow_ref_mut(cs).stop_measurement(now);
+    let now = CLOCK.now_ms();
+    STATE.with_mut(|state| {
+        state.stop_measurement(now);
     });
 }
 
@@ -1418,7 +1437,7 @@ async fn gatt_events_task(
 fn handle_control_write(cmd_data: &[u8], channels: &'static DataPointChannels) {
     // Read the clock once, outside the critical section: this is the instant the
     // write arrived, and every path below stamps activity with the same value.
-    let now = now_ms();
+    let now = CLOCK.now_ms();
     let immediate_response = match cmd_data.first().copied() {
         Some(op_code_byte) => match ControlOpCode::from_byte(op_code_byte) {
             Some(op_code) => {
@@ -1426,25 +1445,24 @@ fn handle_control_write(cmd_data: &[u8], channels: &'static DataPointChannels) {
                     "Control Point Received: {:?}",
                     defmt::Debug2Format(&op_code)
                 );
-                critical_section::with(|cs| {
-                    let mut device_state = DEVICE_STATE.borrow_ref_mut(cs);
+                STATE.with_mut(|device_state| {
                     if op_code.counts_as_activity() {
                         device_state.record_activity(now);
                     }
-                    progressor::process(op_code, cmd_data, &mut device_state)
+                    progressor::process(op_code, cmd_data, now, device_state)
                 })
             }
             None => {
-                critical_section::with(|cs| {
-                    DEVICE_STATE.borrow_ref_mut(cs).record_activity(now);
+                STATE.with_mut(|state| {
+                    state.record_activity(now);
                 });
                 warn!("Ignoring unsupported OpCode: {:#x}", op_code_byte);
                 None
             }
         },
         None => {
-            critical_section::with(|cs| {
-                DEVICE_STATE.borrow_ref_mut(cs).record_activity(now);
+            STATE.with_mut(|state| {
+                state.record_activity(now);
             });
             warn!("Control Point write with empty payload");
             None

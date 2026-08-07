@@ -148,16 +148,21 @@ pub type WeightMeasurementBatch = arrayvec::ArrayVec<(f32, u32), SAMPLES_PER_PAC
 /// Act on a decoded control-point command, and log what core cannot.
 ///
 /// The decision-making itself is [`crimpdeq_core::progressor::state::process`],
-/// which is pure and host-tested. This wrapper supplies the clock, turns a
-/// response into a notification-ready [`DataPoint`], and reports a malformed
-/// payload — the one thing worth saying out loud, because a command that is
-/// silently ignored looks to the client exactly like one that did nothing.
+/// which is pure and host-tested. This wrapper turns a response into a
+/// notification-ready [`DataPoint`] and reports a malformed payload — the one
+/// thing worth saying out loud, because a command that is silently ignored
+/// looks to the client exactly like one that did nothing.
+///
+/// `now_ms` comes from the caller rather than from [`now_ms`] here, so a write
+/// that both counts as activity and is dispatched stamps one instant instead of
+/// two readings a few microseconds apart.
 pub fn process(
     op_code: ControlOpCode,
     data: &[u8],
+    now_ms: u32,
     device_state: &mut DeviceState,
 ) -> Option<DataPoint> {
-    match crimpdeq_core::progressor::state::process(op_code, data, now_ms(), device_state) {
+    match crimpdeq_core::progressor::state::process(op_code, data, now_ms, device_state) {
         Outcome::Handled => None,
         Outcome::Respond(response) => Some(DataPoint::from_response(response)),
         Outcome::Rejected(Rejection::CalibrationWeight) => {
@@ -270,7 +275,7 @@ impl DataPoint {
     ///
     /// This queue is never drained to make room for measurements, so waiting here
     /// cannot be starved by acquisition backpressure.
-    pub async fn send(self, channels: &'static DataPointChannels) {
+    pub async fn send(self, channels: &DataPointChannels) {
         channels.control.send(self).await;
     }
 
@@ -293,7 +298,7 @@ impl DataPoint {
     /// always another measurement — never a pending command response.
     ///
     /// Returns `true` if a packet had to be discarded.
-    pub fn try_send_measurement(self, channels: &'static DataPointChannels) -> bool {
+    pub fn try_send_measurement(self, channels: &DataPointChannels) -> bool {
         let queue = &channels.measurements;
         // `TrySendError::Full` hands the packet back, so the common path costs
         // no copy beyond the move into the queue.

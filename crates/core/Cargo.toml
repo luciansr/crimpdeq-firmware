@@ -11,11 +11,16 @@ description = "Host-testable, hardware-agnostic core logic for the Crimpdeq firm
 # the firmware depends on this crate with `default-features = false` and opts in
 # only under its own `test-mode`, so a production build compiles neither the
 # mock nor `libm`, and `ControlOpCode` has no vendor variant at all.
-default   = ["status-led", "test-mode"]
+default   = ["test-mode"]
 test-mode = ["dep:libm"]
-# Colour model for the optional status LED. Same arrangement: default-on for the
-# host test run, opted into explicitly by the firmware's own `status-led`.
-status-led = []
+
+# There is deliberately no `status-led` feature here any more. The colour model
+# used to be behind one, which meant `DeviceStatus` did not exist in a build
+# without an LED — so every call site in the application needed a `#[cfg]`, and
+# `platform::NoIndicator`, whose entire job is to remove those, could not exist
+# either. The status model is now unconditional and the *board* decides whether
+# anything is wired to it. A build with no indicator instantiates `NoIndicator`,
+# nothing calls `DeviceStatus::color`, and the linker drops it.
 
 [dependencies]
 embedded-hal = "1.0.0"

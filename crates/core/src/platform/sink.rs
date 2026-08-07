@@ -1,0 +1,46 @@
+//! Where the application puts things for the radio to notify.
+
+use crate::progressor::Response;
+
+/// The outbound side of the link, as far as the application is concerned.
+///
+/// Two methods, and **the asymmetry between them is the contract** rather than
+/// an implementation detail of whoever wrote the queues:
+///
+/// - [`PacketSink::send_response`] is `async` and lossless. A response answers a
+///   specific command, so a dropped one looks to the client exactly like a
+///   command that silently did nothing. Waiting is correct — the caller is not
+///   on the acquisition path.
+///
+/// - [`PacketSink::try_send_measurement`] cannot wait, and says so in its
+///   signature by not being `async`. The acquisition loop is paced by the ADC's
+///   data-ready signal, so time spent blocking here is time not spent reading
+///   conversions — and because reported timestamps come from an output counter
+///   rather than from a clock, a stall would emit *contiguous* timestamps across
+///   a *discontinuous* signal. The waveform would come back silently
+///   time-compressed. Dropping instead leaves a visible gap in the timestamps,
+///   which a client can detect; time compression is undetectable.
+///
+/// Whether that is one queue or two is the board's business. On the nRF52840 it
+/// is two, so the eviction can never reach a pending command response.
+///
+/// `&self` throughout: three tasks send through the same sink concurrently.
+#[allow(async_fn_in_trait)]
+pub trait PacketSink {
+    /// Queue a command response, waiting for room.
+    async fn send_response(&self, response: Response<'_>);
+
+    /// Queue a batch of measurements without ever waiting.
+    ///
+    /// Returns `true` if a packet had to be discarded to make room. Callers
+    /// count that rather than ignoring it: a drop is the only on-device evidence
+    /// that the link could not keep up with the configured report rate.
+    fn try_send_measurement(&self, samples: &[(f32, u32)]) -> bool;
+
+    /// Discard everything queued.
+    ///
+    /// Called around connect and disconnect: data staged for one client is
+    /// meaningless to the next, and a stale command response would arrive
+    /// unsolicited.
+    fn clear(&self);
+}

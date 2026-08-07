@@ -57,7 +57,12 @@ report-rate-1000 = []
 # `default` before shipping on battery.
 usb-diag = []
 # External D6 WS2812-family LED plus the XIAO's built-in RGB LED.
-status-led = ["crimpdeq-core/status-led"]
+#
+# Forwards nothing any more: `crimpdeq_core::status` is unconditional, so a
+# build without this feature still has `DeviceStatus` and uses
+# `platform::NoIndicator` instead of a `#[cfg]` at every call site. What this
+# feature now gates is exactly what it names — the PWM drivers and the pins.
+status-led = []
 # Standalone direct-GPIO onboard RGB cycle used for bench diagnosis.
 led-self-test = []
 # Minimal S140 advertising probe, kept as the control experiment that settled
