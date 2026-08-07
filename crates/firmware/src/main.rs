@@ -331,7 +331,7 @@ async fn main(spawner: Spawner) -> ! {
     // reach the application from reset — but the ordering is kept because the
     // controller wants the radio peripherals before anything else claims them,
     // and because a failure here is the one worth seeing first.
-    usb_diag::set_stage(usb_diag::Stage::SoftdeviceEnabling);
+    usb_diag::set_stage(usb_diag::Stage::ControllerInit);
     let (controller, mpsl) = init_controller(BleP {
         rtc0: peripherals.RTC0,
         timer0: peripherals.TIMER0,
@@ -354,7 +354,7 @@ async fn main(spawner: Spawner) -> ! {
         ppi_ch31: peripherals.PPI_CH31,
     });
     spawner.spawn(mpsl_task(mpsl).unwrap());
-    usb_diag::set_stage(usb_diag::Stage::SoftdeviceEnabled);
+    usb_diag::set_stage(usb_diag::Stage::ControllerReady);
     #[cfg(feature = "status-led")]
     {
         startup_red.set_high();
@@ -382,6 +382,10 @@ async fn main(spawner: Spawner) -> ! {
     let mut peripheral = stack.peripheral();
 
     let server = Server::new_default(device_name).expect("Progressor GATT registration failed");
+    // Here, not two hundred lines below. The checkpoint used to sit after the
+    // console had started and claim the GATT server as its milestone, which
+    // made a hang in the USB block look like a hang in GATT registration.
+    usb_diag::set_stage(usb_diag::Stage::GattRegistered);
 
     #[cfg(feature = "usb-diag")]
     {
@@ -466,6 +470,11 @@ async fn main(spawner: Spawner) -> ! {
 
     // Now that interrupts and timers work, give a monitor opened right after
     // flashing a moment to attach before the rest of startup scrolls past.
+    //
+    // Checkpointed separately because this is the *only* call a normal boot
+    // makes that a safe-mode boot does not — safe mode parks above it — so it
+    // is the one place a working console cannot vouch for.
+    usb_diag::set_stage(usb_diag::Stage::HostWindow);
     #[cfg(feature = "usb-diag")]
     {
         let attached = usb_diag::wait_for_host(Duration::from_secs(3)).await;
@@ -476,7 +485,7 @@ async fn main(spawner: Spawner) -> ! {
     }
 
     embassy_futures::yield_now().await;
-    usb_diag::set_stage(usb_diag::Stage::GattRegistered);
+    usb_diag::set_stage(usb_diag::Stage::SensorsInit);
     diag!("boot: GATT server registered, BLE host running");
 
     #[cfg(feature = "status-led")]
@@ -648,6 +657,13 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(measurement_task(channels, load_cell).unwrap());
     spawner.spawn(battery_voltage_task(battery_adc, battery_enable, channels).unwrap());
     spawner.spawn(deep_sleep_task().unwrap());
+    // Checkpointed because a spawned task that loops without a yielding `await`
+    // starves the cooperative executor with no panic and no disconnect — the
+    // failure mode that once killed the BLE link on ESP32. Recording after the
+    // spawns separates "a task never started" from "a task started and ate the
+    // executor", which look identical from outside.
+    usb_diag::set_stage(usb_diag::Stage::TasksSpawned);
+    diag!("boot: measurement, battery and sleep tasks spawned");
 
     // The optional status display drives both the external D6 addressable LED
     // and the XIAO's built-in RGB LED.
@@ -668,6 +684,7 @@ async fn main(spawner: Spawner) -> ! {
         spawner.spawn(status_led_task(status_led).unwrap());
         diag!("boot: status LED task started");
     }
+    usb_diag::set_stage(usb_diag::Stage::LedStarted);
 
     // Initialization is complete: disarm hang detection so the next reset boots
     // the application rather than safe mode.

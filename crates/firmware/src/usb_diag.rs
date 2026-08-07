@@ -112,18 +112,40 @@ pub enum SafeModeReason {
 ///
 /// Numbered rather than named because the value has to survive into an image
 /// that may not share this one's string addresses.
+///
+/// **The values must follow the boot order**, because that is the only thing
+/// that makes "reached stage N" mean "got at least this far". They stopped
+/// doing so once USB moved after the controller: the sequence ran 1, 2, 4, 5,
+/// 3, 6, 7, 8, and `describe()` then explained stage 3 as "before enabling the
+/// SoftDevice" when the controller was already up. That sentence cost a session
+/// an hour of chasing a BLE failure that had not happened. If you reorder the
+/// boot sequence, reorder this with it.
+///
+/// The two controller stages were called `SoftdeviceEnabling`/`SoftdeviceEnabled`
+/// from the S140 attempt. Nothing enables a SoftDevice any more — `nrf-sdc`
+/// links Nordic's controller as a static library — so they are named for what
+/// they now bracket.
+///
+/// One transitional wrinkle: the retained record and the flash journal store
+/// this as a bare `u8`, so the first boot after upgrading past this change
+/// reports the *previous* boot's stage under the new numbering. It is wrong
+/// once, then correct.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Stage {
     Reset = 0,
     HalInit = 1,
     Identity = 2,
-    UsbStarted = 3,
-    SoftdeviceEnabling = 4,
-    SoftdeviceEnabled = 5,
-    GattRegistered = 6,
-    SensorsReady = 7,
-    Advertising = 8,
+    ControllerInit = 3,
+    ControllerReady = 4,
+    GattRegistered = 5,
+    UsbStarted = 6,
+    HostWindow = 7,
+    SensorsInit = 8,
+    SensorsReady = 9,
+    TasksSpawned = 10,
+    LedStarted = 11,
+    Advertising = 12,
 }
 
 impl Stage {
@@ -131,27 +153,39 @@ impl Stage {
         match bits {
             1 => Self::HalInit,
             2 => Self::Identity,
-            3 => Self::UsbStarted,
-            4 => Self::SoftdeviceEnabling,
-            5 => Self::SoftdeviceEnabled,
-            6 => Self::GattRegistered,
-            7 => Self::SensorsReady,
-            8 => Self::Advertising,
+            3 => Self::ControllerInit,
+            4 => Self::ControllerReady,
+            5 => Self::GattRegistered,
+            6 => Self::UsbStarted,
+            7 => Self::HostWindow,
+            8 => Self::SensorsInit,
+            9 => Self::SensorsReady,
+            10 => Self::TasksSpawned,
+            11 => Self::LedStarted,
+            12 => Self::Advertising,
             _ => Self::Reset,
         }
     }
 
     /// What the firmware was doing when it stopped here.
+    ///
+    /// Each string names what runs *after* the checkpoint, because a recorded
+    /// stage means "reached this, then stopped" — so the useful thing to print
+    /// is what it stopped inside, not what it had already finished.
     pub fn describe(self) -> &'static str {
         match self {
             Self::Reset => "before the HAL was initialized",
             Self::HalInit => "in embassy_nrf::init (clocks, GPIO, time driver)",
             Self::Identity => "resolving the device identity",
-            Self::UsbStarted => "after starting USB, before enabling the SoftDevice",
-            Self::SoftdeviceEnabling => "inside Softdevice::enable",
-            Self::SoftdeviceEnabled => "registering the GATT server",
-            Self::GattRegistered => "initializing the sensor and battery ADC",
-            Self::SensorsReady => "starting tasks and advertising",
+            Self::ControllerInit => "bringing up MPSL and the SoftDevice Controller",
+            Self::ControllerReady => "building the TrouBLE stack and GATT server",
+            Self::GattRegistered => "starting the USB console",
+            Self::UsbStarted => "reporting boot state, waiting for a console host",
+            Self::HostWindow => "initializing the sensor and battery ADC",
+            Self::SensorsInit => "finishing sensor and battery ADC setup",
+            Self::SensorsReady => "spawning the measurement, battery and sleep tasks",
+            Self::TasksSpawned => "starting the status LED task",
+            Self::LedStarted => "entering the advertising loop",
             Self::Advertising => "running normally",
         }
     }
