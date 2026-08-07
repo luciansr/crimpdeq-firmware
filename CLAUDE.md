@@ -538,14 +538,22 @@ Branch `controller/nrf52840` was created from the prior working revision and is
 **committed and pushed**. Host tests: 138 in `crates/core`; default HX711,
 NAU7802-320, ADS1220-1000, and dual-LED test mode builds compile.
 
-On nRF52840 hardware, as of the second session:
+On nRF52840 hardware, as of the second session: **the port works.** 25 of 25 HIL
+tests pass in the default 80 Hz configuration, and `measure` reports 80.00 Hz
+with zero jitter, zero gaps and zero malformed packets — matching the ESP32-C3
+reference numbers exactly.
 
-- **The BLE stack works.** `trouble-probe` brings up MPSL, the HFCLK handover,
-  the SoftDevice Controller and the TrouBLE host, and advertises — confirmed by a
-  scan seeing `C0:1E:E1:0B:DE:C0=ProbeTrouble`.
-- **The firmware does not finish booting.** It reaches `Stage::UsbStarted`
-  (`main.rs:399`) and hangs; the watchdog resets it and no panic is retained. BLE
-  bring-up is ruled out as the cause. No HIL run has been possible yet.
+Two things to know before running the suite here:
+
+- **The HIL harness cannot flash this board yet.** `board::provision()` shells
+  out to `probe-rs run` and reads RTT, which is the ESP32-C3 path; the nRF52840
+  board has no SWD probe. Run it against an already-flashed board with
+  `CRIMPDEQ_HIL_NO_FLASH=1`, and see `HANDOFF_NRF52840.md` for the fix — the
+  harness should take the controller type and dispatch to the DFU + USB-console
+  path that `--bin flash` and `--bin monitor` already implement.
+- **The first boot after a flash lands in safe mode**, because the retained
+  record survives DFU with `BOOT_IN_PROGRESS` set. Clear it with
+  `cargo run -p crimpdeq-hil --bin monitor -- --send clear`.
 
 [`HANDOFF_NRF52840.md`](HANDOFF_NRF52840.md) carries the detail and the ordered
 next steps. Read it before touching this port.

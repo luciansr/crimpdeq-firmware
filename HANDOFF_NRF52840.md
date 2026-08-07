@@ -11,30 +11,58 @@ on both RGB LEDs.
 
 Branch `controller/nrf52840`, committed and pushed to `origin`.
 
+## The port works
+
+**25 of 25 HIL tests pass on nRF52840** in the default 80 Hz configuration
+(209.9 s). The firmware advertises, connects, answers the Progressor protocol and
+streams measurements:
+
+```
+app version        2.0.4          calibration factor 0.08
+progressor id      566a6bed9f10   battery            4017 mV
+
+samples 640 · packets 128 (16.0/s, 5.0 each) · 80.00 Hz (+0.00%)
+spacing 12500.0 us mean, 12500..12500 range · jitter 0.00 us stdev
+gaps 0 · malformed 0 · load -0.05 .. 46.72 kg
+```
+
+Those match the ESP32-C3 reference numbers exactly, and the calibration factor
+shows the flash-backed calibration path reads correctly.
+
 ## Where to start
 
-The BLE stack is proven on hardware; the firmware is not. In order:
+1. **Teach the HIL harness which controller it is driving.** This is the next
+   real task. `crates/hil/src/board.rs` is ESP32-era: `provision()` shells out to
+   `probe-rs run` and reads the boot log over RTT. The nRF52840 board has **no
+   SWD probe**, and the chip has no USB Serial/JTAG, so that path cannot work
+   here — the run above only happened because `CRIMPDEQ_HIL_NO_FLASH=1` skipped
+   it against an already-flashed board:
 
-1. **Renumber `usb_diag::Stage` so its values follow the boot order, and fix
-   `describe()`.** Do this first — it is currently *wrong*, not merely coarse.
-   USB moved after BLE init but kept its old number, so the sequence runs 1, 2,
-   **4, 5, 3**, 6, 7, 8 and stage 3 is described as *"after starting USB, before
-   enabling the SoftDevice"*. That sentence cost the second session an hour of
-   chasing a BLE-init failure that had not happened.
-2. **Add checkpoints across the two blind regions.** Between `UsbStarted`
-   (`main.rs:399`) and `GattRegistered` (`:479`) exactly one call runs that safe
-   mode never reaches — `wait_for_host`. After `GattRegistered` four tasks are
-   spawned with no checkpoint between them. The hang is in one of those two
-   regions.
-3. **Re-flash and read the console**, not the journal — see the staleness warning
-   under "The firmware's remaining failure".
-4. Suspect first: a spawned task looping without a yielding `await`. `CLAUDE.md`
-   records that this starves the cooperative executor silently, with no panic and
-   no disconnect; it is exactly how the ESP32 mock load cell once killed the BLE
-   link. Checkpoints will confirm or eliminate it.
+   ```bash
+   CRIMPDEQ_HIL_NO_FLASH=1 cargo test -p crimpdeq-hil -- --ignored --test-threads=1
+   ```
 
-Once the firmware boots, the first real milestone is a HIL run:
-`cargo test -p crimpdeq-hil -- --ignored --test-threads=1`.
+   `BuildConfig` should carry the controller, and `provision()` should dispatch
+   on it: probe-rs + RTT for ESP32-C3, and for nRF52840 the DFU path that
+   `--bin flash` already implements plus the USB console that `--bin monitor`
+   already reads. Both halves exist; nothing is joined up. Until then
+   `--bin sweep` cannot run on this board either, because it reflashes per
+   configuration.
+
+2. **Boot #1 after a flash lands in safe mode, so every flash costs a `clear`.**
+   The retained record survives DFU with `BOOT_IN_PROGRESS` still set, so the
+   first boot of a freshly flashed image is classified as a hang that never
+   happened. Not root-caused. Reset the record when the image changes, or have
+   the bootloader hand-off clear it. This is the single most misleading behaviour
+   left: it is what disguised a working firmware as a hang for most of a session.
+
+   ```bash
+   cargo run -p crimpdeq-hil --bin monitor -- --send clear --seconds 60
+   ```
+
+3. **Then the rest of the rate ladder** — `decimate-2`, `decimate-4`, `fast`, and
+   the still-unrun `decimate-25` — which needs (1) first, since the sweep
+   reflashes for each.
 
 ## Decision: TrouBLE, not the factory SoftDevice
 
@@ -278,43 +306,41 @@ Now:
   BLE dependency.
 - `crates/hil`: 25 hardware tests ignored, host tests and clippy clean.
 - The firmware is ported to TrouBLE, builds, links (203,820 bytes, 26% of the
-  application region), flashes and **boots**. Its BLE identity is right:
-  `Progressor_7222`, version 2.0.4, `adc=80Hz report=80Hz ratio=1
-  samples/packet=5`.
+  application region), flashes, boots through all twelve stages, advertises and
+  serves the Progressor protocol.
 - `trouble-probe` **advertises on the shipping dependency set** — see above.
-- The firmware does **not** finish booting. Details below.
+- **25 of 25 HIL tests pass** in the default 80 Hz configuration.
 
-### The firmware's remaining failure
+### The "hang" that never was, and what it cost
 
-It reaches `Stage::UsbStarted` (`main.rs:399`) and stops; the 30 s watchdog
-fires. No panic is retained, so it is a hang, not a panic.
+For most of a session the firmware looked like it hung at `Stage::UsbStarted`.
+It did not. **Nothing in the boot sequence was ever broken** — the instrument
+reporting on it was, in three compounding ways, and each one is worth knowing
+because none of them announces itself:
 
-**BLE bring-up is not the cause, and this is now established twice over.**
-`set_stage` is plain overwrite, so a recorded `UsbStarted` means the
-`SoftdeviceEnabling` and `SoftdeviceEnabled` checkpoints either side of
-`init_controller` (`main.rs:334` and `:357`) had already run. Independently, the
-probe brings up exactly the same MPSL → SDC → host → advertise chain and
-succeeds. What is left is the region between `UsbStarted` and `GattRegistered`
-(`main.rs:479`), and everything spawned after it.
-
-**Two known gaps in the instrument, to fix before diagnosing further:**
-
-- **The `Stage` enum's numbers no longer match the boot order.** USB moved after
-  BLE init but kept its old value, so the sequence now runs 1, 2, **4, 5, 3**, 6,
-  7, 8 — and `describe()` reports stage 3 as *"after starting USB, before
-  enabling the SoftDevice"*, which is false. That string cost this session an
-  hour of chasing BLE init. Renumber it and fix the descriptions first.
-- **Two uninstrumented gaps.** Exactly one call runs in a normal boot that safe
-  mode never reaches (`wait_for_host`), and four task spawns sit between
-  `GattRegistered` and `Advertising` with no checkpoint between them. `CLAUDE.md`
-  already records that a task looping without a yielding `await` starves the
-  cooperative executor silently — that is a live candidate here, and checkpoints
-  would settle it rather than leaving it a hypothesis.
+- **`Stage`'s values stopped following the boot order.** USB moved after
+  controller init but kept its old number, so the sequence ran 1, 2, **4, 5, 3**,
+  6, 7, 8 and `describe()` explained stage 3 as *"before enabling the
+  SoftDevice"* when the controller was already up. An enum whose ordering is the
+  whole meaning of the value must be reordered whenever the boot is. Fixed, with
+  the S140-era names replaced by what they now bracket.
+- **`GattRegistered` was recorded two hundred lines after the GATT server was
+  created**, so a stall in the USB block was reported as a stall in GATT
+  registration. Moved to the line it describes.
+- **`clear` could not clear a hang** (see above), so a board that had not
+  completed one boot re-entered safe mode indefinitely — and safe mode parks
+  *before* the checkpoint that would have revealed it. That is what made a
+  working firmware look permanently stuck.
 
 **Reading the journal after a hang needs care.** A watchdog reset lands in the
 bootloader because `GPREGRET` is already set, so the *application never runs to
 record the boot that failed* and the journal is one cycle stale. That misled this
-session once. Prefer the console on the following boot.
+session once too. Prefer the console on the following boot.
+
+The transferable lesson, and the reason this is written up at length: every
+wrong turn here came from trusting a diagnostic string instead of checking it
+against the code that emitted it. When a symptom points somewhere surprising,
+verify the instrument before investigating the destination.
 
 ### Connectable advertisements must put Flags first
 
@@ -362,15 +388,19 @@ cargo run -p crimpdeq-hil --bin monitor -- --send clear --seconds 90
 
 ## What is still unverified
 
-- Everything above the BLE link on nRF52840: the Progressor protocol, the
-  resample chain, calibration flash, both RGB LEDs, battery scaling, system-off.
-  None of it has run, because the firmware does not finish booting.
-- The firmware's own advertising and GATT server. The *stack* underneath them is
-  proven by the probe; the firmware's use of it is not.
-- Every physical ADC path. No load cell or converter is attached.
+- **Every rate configuration except the default 80 Hz.** `decimate-2`,
+  `decimate-4`, `fast` and `decimate-25` have not run on nRF52840, and cannot
+  until the harness can flash this board (item 1 above).
+- Both RGB LEDs, on a board with none wired.
+- The low-battery warning path. It needs a real pack discharging below 3.3 V.
+- System OFF and the deep-sleep paths.
+- Every physical ADC path. No load cell or converter is attached, by design.
 
-Verified this session, so do not re-litigate:
+Verified on nRF52840 hardware, so do not re-litigate:
 
+- The Progressor protocol, the resample chain, timestamping, the packet queue,
+  the test-mode waveforms and the flash-backed calibration read — all covered by
+  the 25 passing HIL tests and the `info`/`measure` output above.
 - The `usb-diag` console works under TrouBLE — live lines, retained panics with
   file and line, safe mode, and `dfu`/`clear`/`reset`. It is the instrument that
   found everything above.
