@@ -350,10 +350,37 @@ fn generate_package(root: &Path, hex: &Path) -> Result<PathBuf, String> {
         .arg("--application")
         .arg(hex)
         .arg(&package)
-        .status()
+        .output()
         .map_err(err)?;
+
+    let transcript = format!(
+        "{}{}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+    print!("{transcript}");
+    let status = status.status;
     if !status.success() {
-        return Err(format!("DFU packaging failed ({status})"));
+        return Err(format!(
+            "DFU packaging failed ({status}){}",
+            if transcript.trim().is_empty() {
+                " with no output at all — python died before it ran, which on this box \
+                 is usually the flaky access violation. Retry."
+            } else {
+                ""
+            }
+        ));
+    }
+    // nrfutil's exit code cannot be trusted: it prints a Python traceback and
+    // still exits 0. Observed with a `PermissionError` on the output path, and
+    // the tool went on to "upload" a package that did not exist. The artifact
+    // is the only honest signal, so check for it.
+    if !package.exists() {
+        return Err(format!(
+            "DFU packaging reported success but produced no package at {}.\n  \
+             nrfutil exits 0 even after a traceback — scroll up for the real error.",
+            package.display()
+        ));
     }
     Ok(package)
 }
@@ -438,14 +465,33 @@ fn describe_ports() -> String {
 
 fn upload(root: &Path, package: &Path, port: &str) -> Result<(), String> {
     println!("flash: uploading to {port}");
-    let status = nrfutil(root)
+    // Captured rather than inherited so the transcript can be inspected: like
+    // `genpkg`, this exits 0 after a traceback, and a serial hiccup mid-upload
+    // ("ClearCommError failed") otherwise reads as a clean flash. It is still
+    // echoed, so a watching human sees the progress bar as before.
+    let output = nrfutil(root)
         .args(["dfu", "serial", "-pkg"])
         .arg(package)
         .args(["-p", port, "-b", "115200", "--singlebank"])
-        .status()
+        .output()
         .map_err(err)?;
-    if !status.success() {
-        return Err(format!("DFU upload failed ({status})"));
+
+    let transcript = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    print!("{transcript}");
+
+    if !output.status.success() {
+        return Err(format!("DFU upload failed ({})", output.status));
+    }
+    if transcript.contains("Traceback (most recent call last)") {
+        return Err(
+            "DFU upload reported success but raised an exception — see the traceback above.\n  \
+             The board's flash is in an unknown state; re-run before assuming the firmware hung."
+                .to_string(),
+        );
     }
     Ok(())
 }

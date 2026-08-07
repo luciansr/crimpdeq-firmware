@@ -102,10 +102,11 @@ impl Device {
                         ""
                     }
                 ));
-                if let Some(name) = properties.local_name {
-                    if name.starts_with(proto::NAME_PREFIX) {
-                        return Ok(peripheral);
-                    }
+                if properties
+                    .local_name
+                    .is_some_and(|name| name.starts_with(proto::NAME_PREFIX))
+                {
+                    return Ok(peripheral);
                 }
                 // Some Windows adapters report the scan-response UUID before
                 // they merge the local name from the primary advertisement.
