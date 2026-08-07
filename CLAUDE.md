@@ -59,11 +59,32 @@ why host-testable logic lives in `crates/core`, which is `std` under `cfg(test)`
   `nrf-softdevice` was tried and abandoned — see `HANDOFF_NRF52840.md` for the
   two probes that settled it and the four distinct ways the S140/MBR seam breaks
   an Embassy application.
-- Keep `nrf-mpsl`/`nrf-sdc` 0.2 paired with `bt-hci` 0.3 and `trouble-host` 0.2.4
-  ([embassy-rs/trouble](https://github.com/embassy-rs/trouble)). The newer
-  high-level controller revision used by current Trouble examples does not package
-  Nordic's binary/header payload when consumed as a git dependency, so upgrading these crates
-  independently breaks clean and CI builds.
+- BLE versions come from TrouBLE's own
+  [`examples/nrf52`](https://github.com/embassy-rs/trouble/blob/main/examples/nrf52/Cargo.toml):
+  `trouble-host` 0.7, `bt-hci` 0.9, `embassy-nrf` 0.11, `embassy-executor` 0.10,
+  `embassy-time` 0.5, `embassy-sync` 0.8, and `nrf-mpsl` 0.3 / `nrf-sdc` 0.4
+  redirected by `[patch.crates-io]` in the workspace root to a pinned revision of
+  `alexmoon/nrf-sdc`. **Do not bump one alone**: `trouble-host` and `nrf-sdc` must
+  agree on `bt-hci`, and both must agree with `embassy-nrf` on `embassy-sync`.
+  After any change, confirm exactly one version of each — a duplicate
+  `embassy-executor` builds and links fine and then panics on the board with
+  `Found waker not created by the Embassy executor`:
+
+  ```bash
+  cargo tree --target thumbv7em-none-eabihf -e normal | grep -E "embassy-|heapless|bt-hci"
+  ```
+
+  `nrf-sdc` needs **`multirole`**, not `peripheral`: `trouble-host`'s control
+  runner calls `LeCreateConnCancel`, `LeSetScanEnable` and `LeSetExtAdvEnable`
+  unconditionally, and only `libsoftdevice_controller_multirole.a` defines all
+  three. `peripheral` compiles and then fails at link.
+
+  An earlier version of this guide claimed the git dependency "does not package
+  Nordic's binary/header payload". **That was wrong**, and it cost a session.
+  `nrf-sdc-sys/third_party` is a *symlink* to `../nrf-mpsl-sys/third_party`, where
+  the payload really lives; git on Windows checks symlinks out as plain text files
+  unless Developer Mode and `core.symlinks` are on. The fix is one junction, in
+  `HANDOFF_NRF52840.md`. Linux and macOS need nothing.
 - Nordic's controller bindings run bindgen, which needs libclang **and** the
   freestanding C headers clang ships in its resource directory. The vendored
   libclang (`target/tools/libclang`) is the pip wheel: DLL only. `tools/clang-freestanding/`
@@ -513,10 +534,21 @@ sections and readiness timeout are device-specific); only its calibration lives 
 
 ## Current state, open defects and open questions
 
-Branch `controller/nrf52840` was created from the prior working revision. The
-nRF52840 port is uncommitted and not pushed. Host tests: 138 in `crates/core`,
-21 in `crates/hil`; default HX711, NAU7802-320, ADS1220-1000, and dual-LED test
-mode builds compile. No nRF52840 HIL or bench validation has run yet.
+Branch `controller/nrf52840` was created from the prior working revision and is
+**committed and pushed**. Host tests: 138 in `crates/core`; default HX711,
+NAU7802-320, ADS1220-1000, and dual-LED test mode builds compile.
+
+On nRF52840 hardware, as of the second session:
+
+- **The BLE stack works.** `trouble-probe` brings up MPSL, the HFCLK handover,
+  the SoftDevice Controller and the TrouBLE host, and advertises — confirmed by a
+  scan seeing `C0:1E:E1:0B:DE:C0=ProbeTrouble`.
+- **The firmware does not finish booting.** It reaches `Stage::UsbStarted`
+  (`main.rs:399`) and hangs; the watchdog resets it and no panic is retained. BLE
+  bring-up is ruled out as the cause. No HIL run has been possible yet.
+
+[`HANDOFF_NRF52840.md`](HANDOFF_NRF52840.md) carries the detail and the ordered
+next steps. Read it before touching this port.
 
 ### Open defects
 

@@ -9,7 +9,32 @@ XIAO nRF52840 / XIAO nRF52840 Sense, preserving the Progressor BLE protocol,
 sensor support, calibration storage, test-mode waveform, and status indication
 on both RGB LEDs.
 
-Branch `controller/nrf52840`. Uncommitted and unpushed.
+Branch `controller/nrf52840`, committed and pushed to `origin`.
+
+## Where to start
+
+The BLE stack is proven on hardware; the firmware is not. In order:
+
+1. **Renumber `usb_diag::Stage` so its values follow the boot order, and fix
+   `describe()`.** Do this first — it is currently *wrong*, not merely coarse.
+   USB moved after BLE init but kept its old number, so the sequence runs 1, 2,
+   **4, 5, 3**, 6, 7, 8 and stage 3 is described as *"after starting USB, before
+   enabling the SoftDevice"*. That sentence cost the second session an hour of
+   chasing a BLE-init failure that had not happened.
+2. **Add checkpoints across the two blind regions.** Between `UsbStarted`
+   (`main.rs:399`) and `GattRegistered` (`:479`) exactly one call runs that safe
+   mode never reaches — `wait_for_host`. After `GattRegistered` four tasks are
+   spawned with no checkpoint between them. The hang is in one of those two
+   regions.
+3. **Re-flash and read the console**, not the journal — see the staleness warning
+   under "The firmware's remaining failure".
+4. Suspect first: a spawned task looping without a yielding `await`. `CLAUDE.md`
+   records that this starves the cooperative executor silently, with no panic and
+   no disconnect; it is exactly how the ESP32 mock load cell once killed the BLE
+   link. Checkpoints will confirm or eliminate it.
+
+Once the firmware boots, the first real milestone is a HIL run:
+`cargo test -p crimpdeq-hil -- --ignored --test-threads=1`.
 
 ## Decision: TrouBLE, not the factory SoftDevice
 
