@@ -23,8 +23,7 @@
 //!
 //! # Why integers
 //!
-//! The ESP32-C3 is RV32IMC — it has no hardware FPU, so every `f32` operation is
-//! a software-emulated libcall. Accumulating raw counts in an `i64` and dividing
+//! Accumulating raw counts in an `i64` and dividing
 //! once per output sample means the expensive raw→kg conversion happens at the
 //! *report* rate, not the *acquisition* rate: at a 25:1 ratio that is 25× less
 //! float work.

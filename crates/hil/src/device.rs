@@ -91,11 +91,26 @@ impl Device {
                     }
                     continue;
                 }
+                let advertises_progressor = properties.services.contains(&proto::SERVICE_UUID);
+                seen.push(format!(
+                    "{}={}{}",
+                    properties.address,
+                    properties.local_name.as_deref().unwrap_or("<unnamed>"),
+                    if advertises_progressor {
+                        " [Progressor service]"
+                    } else {
+                        ""
+                    }
+                ));
                 if let Some(name) = properties.local_name {
                     if name.starts_with(proto::NAME_PREFIX) {
                         return Ok(peripheral);
                     }
-                    seen.push(name);
+                }
+                // Some Windows adapters report the scan-response UUID before
+                // they merge the local name from the primary advertisement.
+                if advertises_progressor {
+                    return Ok(peripheral);
                 }
             }
             tokio::time::sleep(Duration::from_millis(400)).await;

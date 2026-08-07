@@ -237,7 +237,7 @@ These matter as soon as you go above the default 80 Hz report rate.
   `Connection parameters updated (interval: N ms, latency: 0, timeout: 4000 ms)`.
   The firmware requests 15–45 ms. At 15 ms and roughly 4 packets per interval, the
   ceiling is about 260 notifications/s.
-- **PHY** — **⋮ menu → Set preferred PHY**. The ESP32-C3 supports 1M and 2M (BLE
+- **PHY** — **⋮ menu → Set preferred PHY**. The nRF52840 supports 1M and 2M (BLE
   5.0). 2M roughly doubles throughput headroom, which matters at 250 Hz and above.
 - **RSSI** — shown live on the Scanner tab and next to the connected device.
   Below about −85 dBm you should expect retransmissions and dropped packets, which
@@ -274,7 +274,7 @@ cargo run -p crimpdeq-hil -- measure --seconds 30
 
 1. Flash a test-mode build (see [`docs/flashing-xiao.md`](../flashing-xiao.md)):
    ```bash
-   cargo +nightly run --release --no-default-features --features board-xiao-esp32c3,test-mode,status-led
+   cargo run --release --no-default-features --features board-xiao-nrf52840,test-mode,status-led
    ```
 2. Scan, filter on `Progressor`, connect.
 3. Subscribe to **Data Point**.

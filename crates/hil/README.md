@@ -11,8 +11,8 @@ event to show for it — passed 103 green tests and only appeared on silicon.
 
 ## Requirements
 
-- A board on USB (`probe-rs list` should show it)
-- `probe-rs` and a nightly Rust toolchain with the `riscv32imc-unknown-none-elf` target
+- A powered XIAO nRF52840 connected to an external SWD probe (`probe-rs list` should show the probe)
+- `probe-rs`, stable Rust with the `thumbv7em-none-eabihf` target, and LLVM/libclang
 - A Bluetooth LE adapter
 
 `btleplug` covers Windows (WinRT), Linux (BlueZ) and macOS (CoreBluetooth), so
@@ -90,17 +90,10 @@ polls battery while measuring.
 
 ## If the board disappears
 
-The firmware deep-sleeps after **4 idle minutes** and calls `rtc.sleep_deep(&[])`
-with an empty wake-source list, so it cannot wake itself. Deep sleep also powers
-down the ESP32-C3's USB Serial/JTAG peripheral, so the board vanishes from USB
-*and* stops advertising — `probe-rs list` finds nothing and a scan finds nothing.
-
-Only a power cycle brings it back. Unplug and replug. The harness checks for a
-probe before flashing and says this explicitly rather than reporting "no debug
-probes were found", which sends you looking for a cable fault that isn't there.
-
-The practical consequence: don't leave long gaps between runs. A full suite takes
-~200 s and keeps the device busy throughout, so it never sleeps mid-run.
+The firmware enters nRF System OFF after **4 idle minutes** and wakes only from a
+reset or power cycle. The external SWD probe remains visible and `probe-rs reset`
+can wake the target. The harness checks for that probe before flashing; if none is
+shown, verify SWDIO, SWCLK, ground, target reference voltage, and board power.
 
 ## Interactive use
 

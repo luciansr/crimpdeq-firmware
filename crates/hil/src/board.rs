@@ -28,7 +28,7 @@ pub fn repo_root() -> PathBuf {
 
 /// Path of the firmware ELF that `probe-rs` flashes.
 pub fn firmware_elf() -> PathBuf {
-    repo_root().join("target/riscv32imc-unknown-none-elf/release/crimpdeq")
+    repo_root().join("target/thumbv7em-none-eabihf/release/crimpdeq")
 }
 
 /// Build the firmware for `config`.
@@ -42,7 +42,6 @@ pub fn build(config: &BuildConfig) -> Result<()> {
         .current_dir(repo_root().join("crates/firmware"))
         .env("DEFMT_LOG", "info")
         .args([
-            "+nightly",
             "build",
             "--release",
             "--no-default-features",
@@ -110,7 +109,7 @@ pub fn flash_and_capture_boot_log(timeout: Duration) -> Result<String> {
         .args([
             "run",
             "--chip",
-            "esp32c3",
+            "nRF52840_xxAA",
             "--no-location",
             "--preverify",
             "--restore-unwritten",
@@ -131,15 +130,7 @@ pub fn flash_and_capture_boot_log(timeout: Duration) -> Result<String> {
 
 /// Fail early, and usefully, when no probe is visible.
 ///
-/// "No connected probes were found" is a misleading message here, because the
-/// usual cause is not a missing cable. The firmware deep-sleeps after four idle
-/// minutes and calls `rtc.sleep_deep(&[])` — an **empty wake-source list** — so
-/// it cannot wake itself. Deep sleep also powers down the ESP32-C3's USB
-/// Serial/JTAG peripheral, so the board vanishes from USB *and* stops
-/// advertising, and only a power cycle brings it back.
-///
-/// That is easy to hit here: leave a board idle between two runs of the suite
-/// and the next one starts against a board that is no longer there.
+/// The XIAO has no on-board debug probe, so HIL requires an external SWD probe.
 fn ensure_probe_present() -> Result<()> {
     let listed = Command::new("probe-rs").arg("list").output();
     let text = match listed {
@@ -156,16 +147,11 @@ fn ensure_probe_present() -> Result<()> {
     if !text.contains("No debug probes were found") {
         return Ok(());
     }
-    Err("no debug probe is visible.\n\
-         \n\
-         If the board was working a moment ago, it has most likely deep-slept: \
-         the firmware sleeps after 4 idle minutes and passes an empty wake-source \
-         list to rtc.sleep_deep(), so it cannot wake itself, and deep sleep also \
-         powers down the USB Serial/JTAG peripheral. The board disappears from USB \
-         and stops advertising until it is power-cycled.\n\
-         \n\
-         Unplug and replug the board, then run the suite again."
-        .into())
+    Err(
+        "no debug probe is visible. Connect an SWD probe to the XIAO's SWD pads, \
+         power the board, and run the suite again."
+            .into(),
+    )
 }
 
 /// Leave the chip running after the probe detaches.
@@ -179,7 +165,7 @@ fn ensure_probe_present() -> Result<()> {
 fn release_probe() {
     std::thread::sleep(Duration::from_millis(500));
     let reset = Command::new("probe-rs")
-        .args(["reset", "--chip", "esp32c3"])
+        .args(["reset", "--chip", "nRF52840_xxAA"])
         .output();
     match reset {
         Ok(output) if output.status.success() => {}

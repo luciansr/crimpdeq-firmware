@@ -10,7 +10,7 @@ and no load cell required:
 
 ```bash
 cargo +nightly run --release --no-default-features \
-  --features board-xiao-esp32c3,test-mode,status-led
+  --features board-xiao-nrf52840,test-mode,status-led
 ```
 
 > The status LED shows magenta whenever test mode is active, so a mocked device is
@@ -84,19 +84,19 @@ Build one configuration at a time — the rates are compile-time features:
 ```bash
 # 80 Hz reporting (the compatibility baseline)
 cargo +nightly run --release --no-default-features \
-  --features board-xiao-esp32c3,test-mode,mock-rate-320,report-rate-80
+  --features board-xiao-nrf52840,test-mode,mock-rate-320,report-rate-80
 
 # 250 Hz reporting
 cargo +nightly run --release --no-default-features \
-  --features board-xiao-esp32c3,test-mode,mock-rate-1000,report-rate-250
+  --features board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-250
 
 # 500 Hz reporting
 cargo +nightly run --release --no-default-features \
-  --features board-xiao-esp32c3,test-mode,mock-rate-1000,report-rate-500
+  --features board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-500
 
 # 1000 Hz reporting — expect trouble
 cargo +nightly run --release --no-default-features \
-  --features board-xiao-esp32c3,test-mode,mock-rate-1000,report-rate-1000
+  --features board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-1000
 ```
 
 For each build, record in this table:

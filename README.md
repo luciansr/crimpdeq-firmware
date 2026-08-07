@@ -6,7 +6,7 @@
 
 Meet [Crimpdeq](https://crimpdeq.com), a portable digital force sensor designed for climbers, coaches, and therapists to measure and train finger strength, pulling power, and endurance.
 
-Crimpdeq is a fully open-source project based on an [ESP32-C3](https://github.com/esp-rs/esp-rust-board) and a WH-C100 crane scale, with firmware fully written in Rust!
+This branch targets the [Seeed Studio XIAO nRF52840](https://wiki.seeedstudio.com/XIAO_BLE/) and a WH-C100 crane scale, with firmware fully written in Rust. It preserves the existing Tindeq-compatible BLE protocol and supports HX711, NAU7802, and ADS1220 load-cell front ends.
 
 
 > [!NOTE]
@@ -33,7 +33,14 @@ Crimpdeq is a fully open-source project based on an [ESP32-C3](https://github.co
 
 ## Building and Running the Firmware
 
-The [Crimpdeq Book](https://book.crimpdeq.com/) covers assembly, calibration, charging, and general usage. For repository-specific instructions, see the [Firmware](https://book.crimpdeq.com/firmware.html) chapter for prerequisites, how to build, flash, and run the firmware, how to enable logs, and troubleshooting.
+Install stable Rust with the `thumbv7em-none-eabihf` target, LLVM/libclang, and `probe-rs`. The default HX711 image drives both RGB indicators and builds with:
+
+```bash
+cd crates/firmware
+cargo build --release
+```
+
+See [Flashing the XIAO nRF52840](docs/flashing-xiao.md) for the SWD wiring, feature examples, and the factory-bootloader-compatible flash layout. The [Crimpdeq Book](https://book.crimpdeq.com/) still covers assembly, calibration, charging, and general usage.
 
 ## Contributing
 Contributions are welcome! Feel free to:

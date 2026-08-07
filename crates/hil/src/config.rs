@@ -55,7 +55,7 @@ pub const CONFIGS: &[BuildConfig] = &[
     // reports and what third-party apps are written against.
     BuildConfig {
         name: "default",
-        features: "board-xiao-esp32c3,test-mode,status-led",
+        features: "board-xiao-nrf52840,test-mode,status-led",
         adc_hz: 80,
         report_hz: 80,
         samples_per_packet: 5,
@@ -64,7 +64,7 @@ pub const CONFIGS: &[BuildConfig] = &[
     // Decimation by a small even ratio, the common real case (NAU7802 at 320).
     BuildConfig {
         name: "decimate-2",
-        features: "board-xiao-esp32c3,test-mode,mock-rate-320,report-rate-160",
+        features: "board-xiao-nrf52840,test-mode,mock-rate-320,report-rate-160",
         adc_hz: 320,
         report_hz: 160,
         samples_per_packet: 10,
@@ -74,7 +74,7 @@ pub const CONFIGS: &[BuildConfig] = &[
     // time (ratio 12.5), so 250 is the closest Tindeq-shaped rate.
     BuildConfig {
         name: "decimate-4",
-        features: "board-xiao-esp32c3,test-mode,mock-rate-1000,report-rate-250",
+        features: "board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-250",
         adc_hz: 1000,
         report_hz: 250,
         samples_per_packet: 15,
@@ -84,7 +84,7 @@ pub const CONFIGS: &[BuildConfig] = &[
     // accumulator overflow or a rounding bias would show up first.
     BuildConfig {
         name: "decimate-25",
-        features: "board-xiao-esp32c3,test-mode,mock-rate-1000,report-rate-40",
+        features: "board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-40",
         adc_hz: 1000,
         report_hz: 40,
         samples_per_packet: 2,
@@ -94,7 +94,7 @@ pub const CONFIGS: &[BuildConfig] = &[
     // deepest queue. This is the configuration most likely to drop packets.
     BuildConfig {
         name: "fast",
-        features: "board-xiao-esp32c3,test-mode,mock-rate-1000",
+        features: "board-xiao-nrf52840,test-mode,mock-rate-1000",
         adc_hz: 1000,
         report_hz: 1000,
         samples_per_packet: 22,

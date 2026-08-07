@@ -1,14 +1,19 @@
-[alias]
-bin = "espflash save-image --chip esp32c3 crimpdeq.bin"
-bin-merged = "espflash save-image --chip esp32c3 crimpdeq.bin --merge"
-flash = "espflash flash --chip esp32c3"
-
-[target.riscv32imc-unknown-none-elf]
-runner = "probe-rs run --chip esp32c3 --no-location --preverify --restore-unwritten --always-print-stacktrace"
+[target.thumbv7em-none-eabihf]
+runner = "probe-rs run --chip nRF52840_xxAA --no-location --preverify --restore-unwritten --always-print-stacktrace"
 
 [env]
 # Defmt Logging
 DEFMT_LOG = "off" # Use "trace/debug/info/error/off,crimpdeq=debug" to enable defmt logging
+
+# Nordic's MPSL/SDC bindings (the `trouble-probe` feature) run bindgen, which
+# needs libclang *and* the freestanding C headers clang normally ships in its
+# resource directory. The vendored libclang here is the pip wheel: DLL only, no
+# headers, so `#include <stdint.h>` fails and the build dies before it starts.
+# `tools/clang-freestanding` supplies the handful of headers Nordic's nrfxlib
+# actually needs. This is the "toolchain friction" that got the TrouBLE
+# approach abandoned earlier in the port; it is bounded, and this is the fix.
+CPATH         = { value = "../../tools/clang-freestanding", relative = true }
+LIBCLANG_PATH = { value = "../../target/tools/libclang/clang/native", relative = true }
 
 # Progressor
 CALIBRATION_CURVE     = "FFFFFFFFFFFFFFFF00000000"
@@ -24,12 +29,12 @@ rustflags = [
   # Defmt support
   "-C",
   "link-arg=-Tdefmt.x",
-  # Link all sections
+  # Cortex-M memory layout and vector table.
   "-C",
-  "link-arg=-Tlinkall.x",
+  "link-arg=-Tlink.x",
 ]
 
-target = "riscv32imc-unknown-none-elf"
+target = "thumbv7em-none-eabihf"
 
 [unstable]
-build-std = ["alloc", "core"]
+build-std = ["core"]

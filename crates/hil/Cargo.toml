@@ -13,8 +13,12 @@ publish     = false
 [dependencies]
 btleplug = "0.11"
 futures  = "0.3"
-tokio    = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
-uuid     = "1"
+# The nRF52840 board has no probe attached, so the firmware's own USB CDC
+# console is the only diagnostic channel and the only route into the factory
+# bootloader. See `src/serial.rs`.
+serialport = "4.9"
+tokio      = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+uuid       = "1"
 
 [lib]
 doctest = false

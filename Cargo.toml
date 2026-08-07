@@ -3,12 +3,35 @@ resolver = "2"
 members  = ["crates/firmware", "crates/core", "crates/hil"]
 # Bare `cargo` commands (test, build, clippy) operate on the host-testable `core`
 # crate, so `cargo test` from the repo root "just works" — no target flags. The
-# firmware targets the ESP32-C3 and is built from `crates/firmware/`, whose own
+# firmware targets the nRF52840 and is built from `crates/firmware/`, whose own
 # `.cargo/config.toml` sets the chip target and the probe-rs runner.
 # `crates/hil` is a host-side harness that needs a board attached, so it is a
 # member (for `cargo test -p crimpdeq-hil`) but not a default member: bare
 # `cargo test` must stay fast and hardware-free.
 default-members = ["crates/core"]
+
+# Nordic's controller crates are declared as ordinary crates.io versions in
+# `crates/firmware/Cargo.toml` and redirected here, which is exactly how
+# TrouBLE's own nRF52 example consumes them. The published 0.3/0.4 releases are
+# behind the revision `trouble-host` 0.7 is developed against, and the two must
+# agree on `bt-hci`; the pin is the combination upstream tests.
+#
+# On **Windows**, one manual step is needed once per machine before this
+# builds. `nrf-sdc-sys/third_party` is a symlink to `../nrf-mpsl-sys/third_party`
+# (that is where Nordic's headers and `libsoftdevice_controller_*.a` actually
+# live), and git checks symlinks out as plain text files unless Developer Mode
+# is on — so bindgen reports `NotExist(".../sdc_soc.h")` while the payload sits
+# intact one directory over. Replace the file with a junction, which needs no
+# privileges:
+#
+#     cd %USERPROFILE%\.cargo\git\checkouts\nrf-sdc-*\<rev>\nrf-sdc-sys
+#     del third_party
+#     mklink /J third_party ..\nrf-mpsl-sys\third_party
+#
+# Linux and macOS check the symlink out correctly and need nothing.
+[patch.crates-io]
+nrf-mpsl = { git = "https://github.com/alexmoon/nrf-sdc.git", rev = "abe49d22ebfc85fae134eb082fbfddf752016a55" }
+nrf-sdc  = { git = "https://github.com/alexmoon/nrf-sdc.git", rev = "abe49d22ebfc85fae134eb082fbfddf752016a55" }
 
 # Build profiles must live at the workspace root — Cargo ignores `[profile.*]`
 # declared in a non-root member, so these apply to the firmware binary.
@@ -22,6 +45,8 @@ codegen-units    = 1     # LLVM can perform better optimizations using a single 
 debug            = 2
 debug-assertions = false
 incremental      = false
-lto              = 'fat'
+# Thin LTO keeps cross-crate optimisation while avoiding the Windows LLVM heap
+# corruption encountered while linking the embedded release image.
+lto              = 'thin'
 opt-level        = 's'
 overflow-checks  = false

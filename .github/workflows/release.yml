@@ -17,18 +17,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: devkit-hx711
-            features: board-esp32c3-devkit,sensor-hx711
-          - name: xiao-hx711
-            features: board-xiao-esp32c3,sensor-hx711
-          - name: devkit-nau7802
-            features: board-esp32c3-devkit,sensor-nau7802
-          - name: xiao-nau7802-320
-            features: board-xiao-esp32c3,sensor-nau7802,nau-rate-320
-          - name: devkit-ads1220
-            features: board-esp32c3-devkit,sensor-ads1220
-          - name: xiao-ads1220-1000
-            features: board-xiao-esp32c3,sensor-ads1220,ads-rate-1000
+          - name: xiao-nrf52840-hx711
+            features: board-xiao-nrf52840,sensor-hx711,status-led
+          - name: xiao-nrf52840-nau7802-80
+            features: board-xiao-nrf52840,sensor-nau7802,status-led
+          - name: xiao-nrf52840-nau7802-320
+            features: board-xiao-nrf52840,sensor-nau7802,nau-rate-320,status-led
+          - name: xiao-nrf52840-ads1220-90
+            features: board-xiao-nrf52840,sensor-ads1220,status-led
+          - name: xiao-nrf52840-ads1220-1000
+            features: board-xiao-nrf52840,sensor-ads1220,ads-rate-1000,status-led
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -36,39 +34,25 @@ jobs:
         uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
-          target: riscv32imc-unknown-none-elf
+          target: thumbv7em-none-eabihf
+      - name: Install build and conversion dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev llvm
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
-      - name: Install espflash
-        run: |
-          curl -L "https://github.com/esp-rs/espflash/releases/latest/download/espflash-x86_64-unknown-linux-gnu.zip" -o "${HOME}/.cargo/bin/espflash.zip" && \
-          unzip "${HOME}/.cargo/bin/espflash.zip" -d "${HOME}/.cargo/bin/" && \
-          rm "${HOME}/.cargo/bin/espflash.zip" && \
-          chmod u+x "${HOME}/.cargo/bin/espflash"
-
       - name: Cargo build
         working-directory: crates/firmware
         run: cargo build --release --no-default-features --features ${{ matrix.features }}
-      - name: Generate binary
+      - name: Generate flash images
         run: |
-          ${HOME}/.cargo/bin/espflash save-image --chip esp32c3 target/riscv32imc-unknown-none-elf/release/crimpdeq crimpdeq-${{ matrix.name }}.bin
-          ${HOME}/.cargo/bin/espflash save-image --chip esp32c3 target/riscv32imc-unknown-none-elf/release/crimpdeq crimpdeq-${{ matrix.name }}-merged.bin --merge
-
-      - name: Compress (Unix)
-        run: |
-          zip -j crimpdeq-${{ matrix.name }}.zip crimpdeq-${{ matrix.name }}.bin
-          zip -j crimpdeq-${{ matrix.name }}-merged.zip crimpdeq-${{ matrix.name }}-merged.bin
-      - name: Upload compressed artifact
+          elf=target/thumbv7em-none-eabihf/release/crimpdeq
+          cp "$elf" crimpdeq-${{ matrix.name }}.elf
+          llvm-objcopy -O ihex "$elf" crimpdeq-${{ matrix.name }}.hex
+          llvm-objcopy -O binary "$elf" crimpdeq-${{ matrix.name }}.bin
+          zip crimpdeq-${{ matrix.name }}.zip crimpdeq-${{ matrix.name }}.elf crimpdeq-${{ matrix.name }}.hex crimpdeq-${{ matrix.name }}.bin
+      - name: Upload release artifacts
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: crimpdeq-${{ matrix.name }}*.zip
-          tag: ${{ github.ref }}
-          file_glob: true
-      - name: Upload binary artifact
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: crimpdeq-${{ matrix.name }}*.bin
+          file: crimpdeq-${{ matrix.name }}*
           tag: ${{ github.ref }}
           file_glob: true

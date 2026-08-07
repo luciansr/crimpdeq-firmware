@@ -1,11 +1,16 @@
 # Crimpdeq Firmware — Contributor & Agent Guide
 
 Firmware for **Crimpdeq**, a portable digital force sensor for climbers, running on
-an **ESP32-C3** and written in Rust (`no_std`, `embassy` async runtime). It reads a
+the **Seeed Studio XIAO nRF52840** and written in Rust (`no_std`, `embassy` async runtime). It reads a
 load cell through a 24-bit ADC and streams calibrated weight measurements over BLE
 using the [Tindeq Progressor API].
 
-> `AGENTS.md` is a symlink to this file — keep guidance here.
+> `AGENTS.md` points agents to this canonical guide.
+>
+> **Current nRF52840 work:** before continuing the port or operating the connected
+> board, read [`HANDOFF_NRF52840.md`](HANDOFF_NRF52840.md). It records the wiring,
+> protected flash ranges, attempts and results so far, current board state, and
+> exact next steps.
 
 [Tindeq Progressor API]: https://tindeq.com/progressor_api/
 
@@ -15,13 +20,13 @@ This is a three-crate Cargo workspace. The **repo root defaults to the host targ
 so `cargo test` from the root "just works" with no flags:
 
 - **`crates/firmware`** — the firmware binary (`package = crimpdeq`). `no_std`/`no_main`,
-  built for `riscv32imc-unknown-none-elf`. Depends on `esp-hal`, `trouble-host`,
+  built for `thumbv7em-none-eabihf`. Depends on `embassy-nrf`, Nordic MPSL/SDC, `trouble-host`,
   `embassy`, and on `crimpdeq-core`. Its own `crates/firmware/.cargo/config.toml` sets
   the chip target, linker flags and the `probe-rs` runner, so building and flashing are
   natural from that directory.
 - **`crates/core`** (`package = crimpdeq-core`) — hardware-agnostic logic, unit-tested
   on the host. It is `no_std` in normal builds (`#![cfg_attr(not(test), no_std)]`) but
-  compiles and tests on the host, so it carries no `esp-hal`/`trouble-host`/`embassy`/
+  compiles and tests on the host, so it carries no HAL/`trouble-host`/`embassy`/
   `defmt` dependency. The firmware plugs concrete hardware types in; tests plug mocks in.
   Logic is extracted here **as the firmware adopts it** — nothing is mirrored that the
   firmware doesn't use.
@@ -37,19 +42,38 @@ applies the firmware's release optimization settings.
 
 ## Why `no_std` / `no_main`
 
-The firmware runs bare-metal on the ESP32-C3 — there is no operating system, so there is
+The firmware runs bare-metal on the nRF52840 — there is no operating system, so there is
 no `std` (no files, threads, or OS allocator) and no OS-provided `main` entry point.
-`#![no_std]` opts out of the standard library; `#![no_main]` lets `esp-rtos`/`embassy`
+`#![no_std]` opts out of the standard library; `#![no_main]` lets `embassy`
 provide the real entry point. These are **required** for embedded and must stay. Because
 `std` is unavailable, host unit tests can't live in the firmware crate — that is exactly
 why host-testable logic lives in `crates/core`, which is `std` under `cfg(test)`.
 
 ## Toolchain, build, test
 
-- CI builds/lints the firmware with **nightly** (`.cargo/config.toml` uses build-std);
-  formatting needs **nightly** `rustfmt` (unstable options in `rustfmt.toml`). Release
-  binaries build on **stable** (the `[unstable]` config is ignored there, so the firmware
-  links the precompiled riscv `rust-std`).
+- Firmware builds use **stable** Rust and the precompiled `thumbv7em-none-eabihf` core.
+  Formatting still needs **nightly** `rustfmt` because `rustfmt.toml` uses unstable options.
+- **BLE is TrouBLE over `nrf-sdc`, not the factory S140.** Nordic's controller is
+  linked as an ordinary static library, so the application owns the chip. The
+  factory S140 image is left on flash and never enabled. Going through it with
+  `nrf-softdevice` was tried and abandoned — see `HANDOFF_NRF52840.md` for the
+  two probes that settled it and the four distinct ways the S140/MBR seam breaks
+  an Embassy application.
+- Keep `nrf-mpsl`/`nrf-sdc` 0.2 paired with `bt-hci` 0.3 and `trouble-host` 0.2.4
+  ([embassy-rs/trouble](https://github.com/embassy-rs/trouble)). The newer
+  high-level controller revision used by current Trouble examples does not package
+  Nordic's binary/header payload when consumed as a git dependency, so upgrading these crates
+  independently breaks clean and CI builds.
+- Nordic's controller bindings run bindgen, which needs libclang **and** the
+  freestanding C headers clang ships in its resource directory. The vendored
+  libclang (`target/tools/libclang`) is the pip wheel: DLL only. `tools/clang-freestanding/`
+  supplies the headers nrfxlib needs, and `crates/firmware/.cargo/config.toml` points
+  `CPATH`/`LIBCLANG_PATH` at them — so no system clang install is required and no
+  environment setup is needed to build.
+- `cortex-m-rt` needs the **`set-vtor`** feature. The factory bootloader jumps to
+  the application without pointing VTOR at its vector table, so without it `main`
+  runs but no interrupt handler is ever reached — USB never enumerates and every
+  `Timer`, and therefore every `await`, blocks forever.
 - The firmware target and embedded link flags live in `crates/firmware/.cargo/config.toml`,
   scoped to that directory so they don't leak into host builds at the root.
 - Logging is `defmt`/RTT; enable via `DEFMT_LOG` in `crates/firmware/.cargo/config.toml`.
@@ -60,8 +84,14 @@ cargo test
 
 # Firmware: build / flash from the firmware crate
 cd crates/firmware
-cargo +nightly build --release
-cargo +nightly run --release            # flash + RTT logs via probe-rs
+cargo build --release
+cargo run --release                     # flash + RTT logs via probe-rs and external SWD
+
+# No probe attached? Flash over USB DFU and read the firmware's own console.
+# Needs no reset button: the running firmware resets itself into the factory
+# bootloader on a 1200-baud touch. See `crates/firmware/src/usb_diag.rs`.
+cargo run -p crimpdeq-hil --bin flash
+cargo run -p crimpdeq-hil --bin monitor
 
 # Format check (as CI runs it), from the repo root
 cargo +nightly fmt --all -- --check
@@ -102,21 +132,23 @@ executor. Only silicon showed it.
 
 ## Boards
 
-The target board is selected at compile time by a mutually-exclusive `board-*` feature; the
-default is the ESP32-C3 DevKit (the original Crimpdeq wiring). `crates/firmware/src/board.rs`
-is the single place GPIOs are named.
+This branch has one board feature: `board-xiao-nrf52840` (the default), covering both
+the XIAO nRF52840 and Sense variants. `crates/firmware/src/board.rs` is the single place
+GPIOs are named. Battery measurement uses the built-in divider on P0.31 and holds its
+active-low enable, P0.14, low while sampling.
 
-| Board                  | Feature                | HX711 clock / data | Battery ADC pin |
-| ---------------------- | ---------------------- | ------------------ | --------------- |
-| ESP32-C3 DevKit        | `board-esp32c3-devkit` | GPIO5 / GPIO4      | GPIO1           |
-| Seeed XIAO ESP32-C3    | `board-xiao-esp32c3`   | GPIO5 / GPIO4      | A1 (GPIO3)      |
+The linker preserves the factory UF2 boot chain. Do not move calibration to the physical
+last flash page: that page holds bootloader settings.
 
-Both boards expect the same battery voltage divider (`R1 = 33 kΩ`, `R2 = 10 kΩ`); GPIO1 is not
-broken out on the XIAO, so its divider feeds A1 instead.
+| Flash range | Owner |
+| ----------- | ----- |
+| `0x00000..0x26FFF` | Factory MBR and S140 image |
+| `0x27000..0xF2FFF` | Crimpdeq application |
+| `0xF3000..0xF3FFF` | Calibration page |
+| `0xF4000..0xFFFFF` | Factory bootloader and settings |
 
 ```bash
-cargo +nightly build --release                                             # DevKit (default)
-cargo +nightly build --release --no-default-features --features board-xiao-esp32c3
+cargo build --release
 ```
 
 ## Sensors
@@ -135,9 +167,9 @@ beyond the first: they wait on DRDY, and no supported converter has a FIFO.
 
 | Sensor  | Feature          | Bus  | Firmware pins                          | Rate feature(s)                           | ADC rate   |
 | ------- | ---------------- | ---- | -------------------------------------- | ----------------------------------------- | ---------- |
-| HX711   | `sensor-hx711`   | GPIO | clk GPIO5, data GPIO4                   | fixed                                     | ~80 Hz     |
-| NAU7802 | `sensor-nau7802` | I2C  | SDA GPIO6, SCL GPIO7                    | `nau-rate-80` (default) / `nau-rate-320`  | 80 / 320   |
-| ADS1220 | `sensor-ads1220` | SPI  | SCK 8, MISO 9, MOSI 10, CS 4, DRDY 5   | `ads-rate-90` (default) / `ads-rate-1000` | 90 / 1000  |
+| HX711   | `sensor-hx711`   | GPIO | D3/P0.29 clock, D2/P0.28 data           | fixed                                     | ~80 Hz     |
+| NAU7802 | `sensor-nau7802` | I2C  | D4/P0.04 SDA, D5/P0.05 SCL              | `nau-rate-80` (default) / `nau-rate-320`  | 80 / 320   |
+| ADS1220 | `sensor-ads1220` | SPI  | D8 SCK, D9 MISO, D10 MOSI, D2 CS, D3 DRDY | `ads-rate-90` (default) / `ads-rate-1000` | 90 / 1000  |
 | Mock    | `test-mode`      | none | none                                    | `mock-rate-80` (default) / `250` / `320` / `1000` | 80–1000 |
 
 The ADS1220 is wired ratiometrically (reference = bridge excitation on REFP0/REFN0). It runs in
@@ -146,11 +178,11 @@ The ADS1220 is wired ratiometrically (reference = bridge excitation on REFP0/REF
 
 ```bash
 # NAU7802 at 320 SPS on the XIAO
-cargo +nightly build --release --no-default-features \
-  --features board-xiao-esp32c3,sensor-nau7802,nau-rate-320
+cargo build --release --no-default-features \
+  --features board-xiao-nrf52840,sensor-nau7802,nau-rate-320
 # ADS1220 at 1000 SPS on the XIAO
-cargo +nightly build --release --no-default-features \
-  --features board-xiao-esp32c3,sensor-ads1220,ads-rate-1000
+cargo build --release --no-default-features \
+  --features board-xiao-nrf52840,sensor-ads1220,ads-rate-1000
 ```
 
 ## ADC rate vs. report rate
@@ -174,8 +206,7 @@ Three properties this buys, all of which are easy to get wrong:
   noise straight into the measurement band. The limitation is narrowband
   interference — a box filter's first sidelobe is only −13 dB. If mains hum ever
   shows up, the cheap fix is a second accumulator stage (sinc²); it is not built.
-- **Integers until the last moment.** The C3 is RV32IMC with no FPU, so `f32` is
-  software-emulated. Accumulating in `i64` means the raw→kg conversion happens once
+- **Integers until the last moment.** Accumulating in `i64` means the raw→kg conversion happens once
   per *reported* sample rather than per *acquired* one.
 - **Counter-derived timestamps.** Each stamp is `(2n+1) × 1e6 / (2 × report_rate)`
   in `u64` — exact, monotonic, jitter-free, and drift-free even at rates whose
@@ -298,11 +329,11 @@ cd crates/firmware
 
 # Simplest: mock at 80 Hz, reporting at 80 Hz
 cargo +nightly run --release --no-default-features \
-  --features board-xiao-esp32c3,test-mode,status-led
+  --features board-xiao-nrf52840,test-mode,status-led
 
 # 1000 Hz acquisition decimated 4:1 to a 250 Hz report rate
 cargo +nightly run --release --no-default-features \
-  --features board-xiao-esp32c3,test-mode,mock-rate-1000,report-rate-250,status-led
+  --features board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-250,status-led
 ```
 
 The mock implements the same `LoadCell` trait as the real drivers and generates
@@ -383,16 +414,10 @@ asks the device to report its configuration. Full byte tables are in
 
 ## Status LED
 
-Optional `status-led` feature: one WS2812-family LED driven from the **RMT**
-peripheral (bit-banging sub-microsecond pulses from an embassy task is not
-possible, and Espressif's `esp-hal-smartled` requires `esp-hal ~1.0`, so it does
-not build against the 1.1.1 pinned here).
-
-Default pin **GPIO21 (XIAO D6)** — free in every sensor combination, no strapping
-role. `status-led-gpio2` moves it to GPIO2 (D0), which needs an external 10 kΩ
-pull-up to 3V3 because GPIO2 is a strapping pin with no internal pull. Wiring,
-power figures and the 3V3 supply caveat are in
-[`docs/hardware/status-led.md`](docs/hardware/status-led.md).
+The default-enabled `status-led` feature drives both indicators: PWM0/EasyDMA sends the
+800 kHz one-wire waveform to the external WS2812-family LED on D6/P1.11, while
+PWM1 drives the XIAO's built-in active-low channels (red P0.26, green P0.30,
+blue P0.06). See [`docs/hardware/status-led.md`](docs/hardware/status-led.md).
 
 | State | Colour |
 | ----- | ------ |
@@ -424,7 +449,7 @@ sleep, which is why "off" and "stranded in deep sleep" look the same.
 
 ## Hardware / wiring
 
-Connection manuals (LiPo + switch + ESP32-C3 + ADC + load cell + battery divider) live
+Connection manuals (LiPo + XIAO nRF52840 + ADC + load cell) live
 in [`docs/hardware/`](docs/hardware/README.md), plus
 [`status-led.md`](docs/hardware/status-led.md) for the indicator LED.
 
@@ -435,8 +460,8 @@ in [`docs/hardware/`](docs/hardware/README.md), plus
   symptoms are written up with the capture that proves them, one disproved
   hypothesis is kept so it is not re-investigated, and §3 is kept after being
   fixed because the cause was nowhere near where the symptom pointed.
-- [`docs/flashing-xiao.md`](docs/flashing-xiao.md) — `espflash` vs `probe-rs` on a
-  bare XIAO over USB-C, and how to turn `defmt` logging on.
+- [`docs/flashing-xiao.md`](docs/flashing-xiao.md) — build, flash layout, external
+  SWD flashing with `probe-rs`, and how to turn `defmt` logging on.
 - [`docs/testing/nrf-connect.md`](docs/testing/nrf-connect.md) — driving the device
   by hand: advertising layout, UUIDs, the exact hex for every command, and how to
   decode a notification byte by byte.
@@ -472,8 +497,8 @@ Delivered as a stack of small branches off `main`, **restructure first**:
    fit, raw→kg conversion, and the persisted blob over `embedded-storage`) into
    `crates/core` with host tests; the firmware's HX711 driver delegates to it. Behavior
    identical.
-3. **`feat/board-features`** — board selection via features: `board-esp32c3-devkit`
-   (default, original wiring) and `board-xiao-esp32c3`. A `board` module is the single
+3. **`feat/board-features`** — historical ESP board selection work. On this branch,
+   `board-xiao-nrf52840` is the sole board feature. A `board` module remains the single
    place GPIOs are named.
 4. **`feat/sensor-nau7802`** — introduce a `LoadCell` trait and a NAU7802 (I2C) driver in
    core with mock-I2C tests; the firmware dispatches on the selected sensor. Compile-time
@@ -481,19 +506,17 @@ Delivered as a stack of small branches off `main`, **restructure first**:
 5. **`feat/sensor-ads1220`** — ADS1220 (SPI) driver with a ratiometric reference + mock-SPI
    tests; compile-time sample rate (`ads-rate-90`/`ads-rate-1000`).
 
-Each sensor is selected at compile time by a mutually-exclusive `sensor-*` feature and each
-board by a `board-*` feature; the default build stays DevKit + HX711 (upstream behavior).
+Each sensor is selected at compile time by a mutually-exclusive `sensor-*` feature. The
+default build is XIAO nRF52840 + HX711 + both status LEDs.
 The bit-banged HX711 stays a firmware-native driver (its microsecond timing, critical
 sections and readiness timeout are device-specific); only its calibration lives in core.
 
 ## Current state, open defects and open questions
 
-Branch `feat/test-mode-resampler`, 21 commits off `main` plus **uncommitted work**
-(the pacing fix below), **nothing pushed and no PR** — opening PRs is the
-maintainer's job, not an agent's. Host tests: 137 in `crates/core`, 21 in
-`crates/hil`. Hardware suite: **25 pass, 0 fail** on four of the five
-configurations — `default` (80 → 80), `decimate-2` (320 → 160), `decimate-4`
-(1000 → 250) and `fast` (1000 → 1000). Only `decimate-25` is unrun.
+Branch `controller/nrf52840` was created from the prior working revision. The
+nRF52840 port is uncommitted and not pushed. Host tests: 138 in `crates/core`,
+21 in `crates/hil`; default HX711, NAU7802-320, ADS1220-1000, and dual-LED test
+mode builds compile. No nRF52840 HIL or bench validation has run yet.
 
 ### Open defects
 
@@ -501,9 +524,9 @@ configurations — `default` (80 → 80), `decimate-2` (320 → 160), `decimate-
 raised upstream on its own with its capture or failing test attached. Currently:
 
 1. **A client's Shutdown command strands the device** — *confirmed, high impact*.
-   app.crimpdeq.com sends `0x6E` as disconnect cleanup; the firmware deep-sleeps
-   with no wake source, so a routine app disconnect requires physically
-   power-cycling the board.
+   app.crimpdeq.com sends `0x6E` as disconnect cleanup; the firmware enters
+   System OFF with no GPIO wake source, so a routine app disconnect requires
+   reset, SWD, or a power cycle.
 2. **Every StartMeasurement is immediately followed by StopMeasurement** —
    *confirmed*. The link is healthy and every command arrives; the client cancels
    the run before it can report. This is what "the board ignores my Measure
@@ -519,7 +542,7 @@ raised upstream on its own with its capture or failing test attached. Currently:
 Keep that file honest: it distinguishes confirmed from hypothesised, and says
 where a cause is not yet established rather than guessing.
 
-### Fixed this session: the mock's pacer replayed every missed tick
+### Inherited fix: the mock's pacer replayed every missed tick
 
 The defect that read as "a run's timestamps do not start at zero" was never in
 the resampler. `Decimator::reset()`, the epoch bump and the loop's reset branch
@@ -532,7 +555,7 @@ the pacer only while a run is active, so every second spent stopped left
 the CPU could synthesise samples — no `await` ever suspending, because every
 deadline was already in the past.
 
-Measured on a XIAO at 320 Hz: a 30 s pause made the next run dump ~9600 samples
+Measured on the earlier XIAO ESP32-C3 target at 320 Hz: a 30 s pause made the next run dump ~9600 samples
 in under a second, overrun the packet queue, log **2928 dropped packets blamed on
 BLE**, and open its timeline 6 439 062 µs from zero. Every downstream assertion
 still passed, because counter-derived timestamps stay perfectly spaced however
@@ -554,7 +577,7 @@ The fix has three parts, and the shape of it matters more than the patch:
   a real suspension point. `TimerPacer` in the firmware supplies only "sleep until
   this instant" via `Timer::at`.
 
-Verified on hardware at 320 Hz: a 10 s run after a 30 s idle went from 2960
+Previously verified on ESP32-C3 hardware at 320 Hz: a 10 s run after a 30 s idle went from 2960
 samples to 3180, back-to-back runs deliver a full 3200, and no drop warning
 appears at any run boundary.
 
@@ -588,11 +611,10 @@ sleeps on an idle timeout at all.
   minutes in its UI, and the device disappears mid-session. Making an active BLE
   connection count as activity is a one-line change; it costs battery life on a
   device left connected. See audit §2.
-- **Deep sleep arms no wake source** (`rtc.sleep_deep(&[])`), so only a power cycle
-  recovers, and it takes USB Serial/JTAG down with it — a board on the bench leaves
-  USB *and* the air. Defensible on the shipped product, which has a physical
-  switch. A timer wake source, or not sleeping while USB is attached, removes the
-  trap. See audit §2b. Predates this work (`52ca39e`). Still reachable in test mode
+- **System OFF arms no GPIO wake source**, so reset, SWD, or a power cycle is
+  required. Defensible on the shipped product, which has a physical switch, but
+  bench testing without an SWD probe requires touching the board. See audit §2b.
+  Still reachable in test mode
   through a client's `Shutdown` (ISSUES.md §1), just not through the idle timer.
 - **An idle-connection disconnect** would answer "how do I stop one app hogging the
   device". BLE has no way for a second central to steal a link, and single-client
@@ -604,7 +626,11 @@ sleeps on an idle timeout at all.
 
 ### Verified on hardware, and what could not be
 
-Confirmed on a XIAO ESP32-C3 in test mode, including through the real
+The XIAO nRF52840 port currently has compile-time and host-test coverage only.
+BLE, battery scaling, system-off behavior, both RGB LEDs, calibration flash,
+and each physical ADC path still require bench validation on an nRF52840 board.
+
+The inherited application/protocol behavior was confirmed on a XIAO ESP32-C3 in test mode, including through the real
 [app.crimpdeq.com](https://app.crimpdeq.com/) client over Web Bluetooth: reported
 battery 4100 mV, firmware version, 81.0 Hz observed, 5 samples/packet, live plotting.
 
@@ -658,6 +684,20 @@ blocking, and none should be written up as passing until someone runs it.
 
 ### Working with the hardware
 
+- **No SWD probe is attached to the nRF52840 board, and the chip has no USB
+  Serial/JTAG peripheral** — the free `esp-println` channel the ESP32-C3 build
+  relied on does not exist here. The replacement is the firmware's own USB CDC
+  console (`crates/firmware/src/usb_diag.rs`, feature `usb-diag`), read from the
+  host with `cargo run -p crimpdeq-hil --bin monitor`. It comes up *before* the
+  SoftDevice, retains panics across a reset, and reports a hang through a
+  watchdog armed before `embassy_nrf::init`. Never diagnose this board by LED
+  colour: an LED cannot separate a hang from a panic, and that mistake has
+  already cost this port a session.
+- **Flashing needs no button press.** `cargo run -p crimpdeq-hil --bin flash`
+  touches the console at 1200 baud, the firmware resets itself into the factory
+  bootloader, and the upload goes to whichever port appears — never a hardcoded
+  COM number. A board that panicked, hung, or lost USB parks itself in the
+  bootloader, so the tool can still reach it.
 - `probe-rs` on this Windows box is flaky: it has crashed silently and segfaulted
   outright mid-flash. **A silent flash is not evidence of a firmware hang** — retry
   before diagnosing. Build commands here retry past a recurring rustc
@@ -674,3 +714,11 @@ blocking, and none should be written up as passing until someone runs it.
 - Keep imports grouped Std/External/Crate (`rustfmt.toml`); `taplo` formats TOML.
 - Clippy runs with `-D warnings`.
 - Do not commit build artifacts (`crimpdeq*.bin`, `target/`).
+- **Commit each goal as it lands** — don't accumulate a session's work into one
+  uncommitted pile. A goal is something that stands on its own: a build that now
+  compiles, a defect fixed, a probe that answered its question, a document
+  brought up to date. Commit it then, with a message saying what changed and
+  why, rather than at the end when the reasoning has to be reconstructed. This
+  branch spent a long session entirely uncommitted, which meant no way to bisect
+  a regression and no way to abandon one experiment without risking another.
+  Pushing is still a separate, explicitly-requested step.

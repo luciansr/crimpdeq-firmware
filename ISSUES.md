@@ -1,5 +1,10 @@
 # Known issues
 
+> These captures and commands describe the original XIAO ESP32-C3 target. The
+> `controller/nrf52840` port keeps the protocol behavior, but its System OFF and
+> external-SWD behavior must be revalidated before carrying these hardware
+> conclusions over unchanged.
+
 Defects found while validating the firmware against real clients, written up so
 each can be raised upstream on its own. Every claim below is backed by a capture
 or a failing test, and where a cause is not yet established this file says so

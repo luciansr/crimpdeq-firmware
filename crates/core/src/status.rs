@@ -1,11 +1,11 @@
 //! Status colours for the addressable indicator LED.
 //!
-//! The colour model is pure arithmetic — no GPIO, no RMT, no timers — so it is
+//! The colour model is pure arithmetic — no GPIO, no PWM, no timers — so it is
 //! host-tested here and the firmware's `status_led` module only has to push the
 //! resulting bytes down the wire.
 //!
-//! All maths is integer. The ESP32-C3 has no FPU, and this runs on every LED
-//! refresh, so an HSV conversion in `f32` would be a surprisingly expensive way
+//! All maths is integer and this runs on every LED refresh, so an HSV conversion
+//! in `f32` would be a surprisingly expensive way
 //! to blink an LED.
 
 /// A 24-bit colour, one byte per channel.

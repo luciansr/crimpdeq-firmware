@@ -3,30 +3,65 @@
 
 use core::cell::RefCell;
 
-use bt_hci::controller::ExternalController;
 use crimpdeq_core::{progressor::Response, resample::Decimator, sensor::LoadCell};
 use critical_section::Mutex;
 use defmt::{debug, error, info, warn};
+use defmt_rtt as _;
 use embassy_executor::Spawner;
-use embassy_futures::{
-    join::join,
-    select::{Either, select},
+use embassy_futures::select::{Either, select};
+#[cfg(feature = "usb-diag")]
+use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
+use embassy_nrf::{
+    bind_interrupts,
+    config::Config as NrfConfig,
+    interrupt::{InterruptExt, Priority},
+    peripherals,
+    saadc::{self, ChannelConfig, Config as SaadcConfig, Saadc},
 };
 use embassy_time::{Duration, Timer};
-use esp_hal::{
-    Async,
-    Config,
-    analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation},
-    clock::CpuClock,
-    interrupt::software::SoftwareInterruptControl,
-    peripherals,
-    rtc_cntl::Rtc,
-    timer::timg::TimerGroup,
-};
-use esp_radio::ble::controller::BleConnector;
-use esp_storage::FlashStorage;
-use panic_rtt_target as _;
+use nrf_mpsl::MultiprotocolServiceLayer;
+use nrf_sdc::SoftdeviceController;
 use trouble_host::prelude::*;
+
+/// Panics are retained across a reset and reported over USB on the next boot.
+///
+/// A spinning panic handler is indistinguishable from a hang once the LED is
+/// the only instrument, and it takes the console down with it. Resetting into
+/// safe mode means the message reaches a host that was not even attached when
+/// the panic happened. See `usb_diag`.
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    usb_diag::retain_panic_and_reset(info)
+}
+
+/// A CPU fault becomes a reportable reset instead of a silent infinite loop.
+///
+/// cortex-m-rt's default `HardFault` handler spins. A fault during startup —
+/// before `main`, before the LED, before USB, before the watchdog is armed —
+/// therefore looks from outside like a board that is simply doing nothing: no
+/// LED, no USB device on the bus, no BLE, and nothing to reset it. That is
+/// indistinguishable from a dozen other failures, which is what makes it worth
+/// a handler of its own.
+#[cortex_m_rt::exception]
+unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    usb_diag::retain_fault_and_reset(format_args!(
+        "HardFault pc={:#010x} lr={:#010x} r0={:#010x}",
+        frame.pc(),
+        frame.lr(),
+        frame.r0()
+    ))
+}
+
+/// An interrupt nobody bound. Also an infinite loop by default.
+///
+/// Resetting is the aggressive choice, and deliberate: on this branch an
+/// unexpected IRQ is a bug in the interrupt-priority split between the
+/// application and S140, and it should be read out rather than hung on. If a
+/// benign one ever shows up, the report names its number.
+#[cortex_m_rt::exception]
+unsafe fn DefaultHandler(irqn: i16) -> ! {
+    usb_diag::retain_fault_and_reset(format_args!("unhandled interrupt {irqn}"))
+}
 
 // Both sleeps this binary can request — the low-battery shutdown and the idle
 // timeout — are compiled out of a test-mode build, which is on a bench and must
@@ -35,7 +70,7 @@ use trouble_host::prelude::*;
 #[cfg(not(feature = "test-mode"))]
 use crate::progressor::SleepReason;
 use crate::{
-    ble::{CONNECTIONS_MAX, L2CAP_CHANNELS_MAX, L2CAP_MTU, Server, advertise},
+    ble::{BleP, Resources, Server, advertising_data, init_controller, scan_response_data},
     progressor::{
         CalibrationPoint,
         ControlOpCode,
@@ -67,6 +102,15 @@ pub mod rates;
 pub mod sensor;
 #[cfg(feature = "status-led")]
 pub mod status_led;
+pub mod storage;
+pub mod usb_diag;
+
+bind_interrupts!(struct Irqs {
+    SAADC => saadc::InterruptHandler;
+    TWISPI0 => embassy_nrf::twim::InterruptHandler<peripherals::TWISPI0>;
+    SPIM3 => embassy_nrf::spim::InterruptHandler<peripherals::SPI3>;
+    USBD => embassy_nrf::usb::InterruptHandler<peripherals::USBD>;
+});
 
 // Helper macro for static allocation
 macro_rules! mk_static {
@@ -97,113 +141,421 @@ static DEVICE_STATE: Mutex<RefCell<DeviceState>> = Mutex::new(RefCell::new(Devic
     pending_test_command: None,
 }));
 
-// ESP-IDF App Descriptor
-esp_bootloader_esp_idf::esp_app_desc!();
+/// Factory-programmed 64-bit nRF device ID, shortened to the six bytes used by
+/// the Progressor protocol and by our static-random BLE address.
+fn nrf_device_id() -> [u8; crimpdeq_core::progressor::DEVICE_ID_SIZE] {
+    // DEVICEID[0..=1] are read-only FICR words at these addresses on nRF52840.
+    // Volatile access is required because this is memory-mapped hardware.
+    let low = unsafe { core::ptr::read_volatile(0x1000_0060 as *const u32) };
+    let high = unsafe { core::ptr::read_volatile(0x1000_0064 as *const u32) };
+    let mut id = [0u8; crimpdeq_core::progressor::DEVICE_ID_SIZE];
+    id[..4].copy_from_slice(&low.to_le_bytes());
+    id[4..].copy_from_slice(&high.to_le_bytes()[..2]);
+    id
+}
 
-#[esp_rtos::main]
+fn nrf_config() -> NrfConfig {
+    // Only the interrupt priorities are changed, matching every `nrf-softdevice`
+    // example. Two reasons the clocks are left alone:
+    //
+    // S140 owns `CLOCK` once enabled, and it is told to run LFCLK from the
+    // board's 32.768 kHz crystal in `ble.rs` — configuring the same clock from
+    // the application first is the arrangement Nordic does not support.
+    //
+    // And `embassy_nrf::init` starts each configured source with an unbounded
+    // `while events_*started == 0 {}`. A crystal that does not start is then an
+    // unbreakable hang before any diagnostic exists, which is the failure mode
+    // this port has been chasing. The defaults use the internal oscillators,
+    // which cannot fail to start; `usb_diag::start_hfxo` brings the crystal up
+    // for USBD separately, with a bounded wait.
+    //
+    // S140 owns priorities 0, 1 and 4. Keep every Embassy interrupt below them.
+    let mut config = NrfConfig::default();
+    config.gpiote_interrupt_priority = Priority::P2;
+    config.time_interrupt_priority = Priority::P2;
+    config
+}
+
+/// Run the multiprotocol service layer.
+///
+/// MPSL arbitrates the radio and must keep running for the controller to make
+/// any progress at all; nothing else in the firmware may block it.
+#[embassy_executor::task]
+async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
+    mpsl.run().await
+}
+
+/// Drive the TrouBLE host.
+///
+/// Separate from the connection loop on purpose: the host has to be polled
+/// continuously, including while the peripheral is between connections, or
+/// advertising never starts.
+#[embassy_executor::task]
+async fn ble_task(mut runner: Runner<'static, SoftdeviceController<'static>, DefaultPacketPool>) {
+    if let Err(error) = runner.run().await {
+        error!("BLE host runner stopped: {:?}", defmt::Debug2Format(&error));
+    }
+}
+
+/// Blink the onboard RGB forever while the console waits for a `dfu` or
+/// `clear`.
+///
+/// Deliberately drives the GPIOs directly rather than going through the PWM
+/// status LED: safe mode exists because something in normal startup broke, so
+/// it must not depend on anything normal startup sets up. The two reasons get
+/// different colours so a glance separates "it panicked" from "it hung" —
+/// though the console says so in words, which is the point of having one.
+#[cfg(feature = "status-led")]
+async fn safe_mode_forever(
+    red: &mut embassy_nrf::gpio::Output<'_>,
+    green: &mut embassy_nrf::gpio::Output<'_>,
+    blue: &mut embassy_nrf::gpio::Output<'_>,
+    reason: usb_diag::SafeModeReason,
+) -> ! {
+    // If USB is itself what broke, no console will ever attach and the board
+    // parks in the factory bootloader instead — reachable by the flashing tool
+    // with no button press. This call does not return in that case.
+    #[cfg(feature = "usb-diag")]
+    usb_diag::safe_mode_bootloader_fallback(Duration::from_secs(20)).await;
+
+    // Active low: `set_low` lights the channel.
+    green.set_high();
+    loop {
+        usb_diag::feed_watchdog();
+        red.set_low();
+        if reason != usb_diag::SafeModeReason::Panic {
+            blue.set_low();
+        }
+        Timer::after(Duration::from_millis(120)).await;
+        red.set_high();
+        blue.set_high();
+        Timer::after(Duration::from_millis(120)).await;
+    }
+}
+
+#[embassy_executor::main]
 async fn main(spawner: Spawner) -> ! {
-    // Initialize RTT for defmt logging
-    rtt_target::rtt_init_defmt!();
+    // Before the HAL, because a spin inside `embassy_nrf::init` — waiting on a
+    // crystal that never starts, say — leaves no executor to recover with. The
+    // watchdog is the only thing that survives that, and it is what makes a
+    // board that stops executing recoverable without touching it.
+    #[cfg(feature = "usb-diag")]
+    usb_diag::arm_boot_watchdog();
 
-    // System initialization
-    let config = Config::default().with_cpu_clock(CpuClock::max());
-    let peripherals = esp_hal::init(config);
+    let mut peripherals = embassy_nrf::init(nrf_config());
 
-    // Allocate 72KB of heap memory
-    esp_alloc::heap_allocator!(size: 72 * 1024);
+    // Classify this reset before anything that can panic or hang, and arm the
+    // marker that turns a hang into a diagnosis after the next reset.
+    let boot = usb_diag::begin_boot();
+    usb_diag::set_stage(usb_diag::Stage::HalInit);
+    // Arm the reset trap here, not where safe mode actually runs. Safe mode is
+    // reached *after* `Softdevice::enable`, so a hang inside that call never
+    // gets there — the watchdog resets, the next boot hangs identically, and
+    // the board loops forever instead of parking somewhere reachable. Arming
+    // on the decision rather than at the destination is what makes a second
+    // failed boot land in the bootloader whatever the failure was.
+    #[cfg(feature = "usb-diag")]
+    if matches!(boot, usb_diag::BootDecision::SafeMode(_)) {
+        usb_diag::arm_bootloader_on_reset();
+    }
 
-    // Initialize RTOS
-    let timg0 = TimerGroup::new(peripherals.TIMG0);
-    let sw_interrupt = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
-    esp_rtos::start(timg0.timer0, sw_interrupt.software_interrupt0);
+    // Peripheral drivers do not select their own NVIC priority. Configure all
+    // optional driver IRQs before any of them is enabled.
+    embassy_nrf::interrupt::SAADC.set_priority(Priority::P3);
+    embassy_nrf::interrupt::TWISPI0.set_priority(Priority::P3);
+    embassy_nrf::interrupt::SPIM3.set_priority(Priority::P3);
+    embassy_nrf::interrupt::USBD.set_priority(Priority::P3);
 
-    // Initialize BLE
-    let bluetooth = peripherals.BT;
-    let ble_config =
-        esp_radio::ble::Config::default().with_default_tx_power(esp_radio::ble::TxPower::P20);
-    let connector = BleConnector::new(bluetooth, ble_config).unwrap();
-    let controller: ExternalController<_, 1> = ExternalController::new(connector);
+    // Drive the onboard active-low RGB directly during startup. This keeps the
+    // diagnostic independent of both PWM drivers and of MPSL's not-yet-ready
+    // critical-section implementation.
+    #[cfg(feature = "status-led")]
+    let (mut startup_red, mut startup_green, mut startup_blue) = {
+        use embassy_nrf::gpio::{Level, Output, OutputDrive};
 
-    // Initialize Flash Storage
-    let flash = FlashStorage::new(peripherals.FLASH);
+        (
+            Output::new(
+                peripherals.P0_26.reborrow(),
+                Level::Low,
+                OutputDrive::Standard,
+            ),
+            Output::new(
+                peripherals.P0_30.reborrow(),
+                Level::High,
+                OutputDrive::Standard,
+            ),
+            Output::new(
+                peripherals.P0_06.reborrow(),
+                Level::High,
+                OutputDrive::Standard,
+            ),
+        )
+    };
+
+    // Resolve this device's identity once and derive the advertised name and
+    // static-random BLE address from the same six bytes.
+    let device_id = crimpdeq_core::progressor::parse_device_id(env!("DEVICE_ID"))
+        .filter(|id| !crimpdeq_core::progressor::is_placeholder_device_id(id))
+        .unwrap_or_else(nrf_device_id);
+    critical_section::with(|cs| {
+        DEVICE_STATE.borrow_ref_mut(cs).device_id = device_id;
+    });
+
+    let name_buffer = mk_static!(
+        [u8; crimpdeq_core::progressor::DEVICE_NAME_SIZE],
+        [0u8; crimpdeq_core::progressor::DEVICE_NAME_SIZE]
+    );
+    let device_name: &'static str =
+        crimpdeq_core::progressor::format_device_name(&device_id, name_buffer);
+    info!("Device: {} (id {:02x})", device_name, device_id);
+
+    usb_diag::set_stage(usb_diag::Stage::Identity);
+
+    // Persist what the *previous* boot managed to record, while NVMC is still
+    // ours. Once S140 is enabled this page cannot be written directly, so this
+    // is the only window — and it is what makes a failure readable when USB,
+    // BLE and every other channel are down. Read it with:
+    //   cargo run -p crimpdeq-hil --bin journal
+    #[cfg(feature = "usb-diag")]
+    usb_diag::journal::write_previous_boot();
+
+    // VBUS must be sampled *before* S140 is enabled and takes `POWER` over.
+    // Reading a SoftDevice-restricted register afterwards returns zero, which
+    // would look exactly like an unplugged board.
+    #[cfg(feature = "usb-diag")]
+    let initial_vbus = usb_diag::read_vbus();
+
+    // Bring the BLE stack up before anything that awaits.
+    //
+    // Less critical than it was under S140 — with no SoftDevice, interrupts
+    // reach the application from reset — but the ordering is kept because the
+    // controller wants the radio peripherals before anything else claims them,
+    // and because a failure here is the one worth seeing first.
+    usb_diag::set_stage(usb_diag::Stage::SoftdeviceEnabling);
+    let (controller, mpsl) = init_controller(BleP {
+        rtc0: peripherals.RTC0,
+        timer0: peripherals.TIMER0,
+        temp: peripherals.TEMP,
+        rng: peripherals.RNG,
+        ppi_ch17: peripherals.PPI_CH17,
+        ppi_ch18: peripherals.PPI_CH18,
+        ppi_ch19: peripherals.PPI_CH19,
+        ppi_ch20: peripherals.PPI_CH20,
+        ppi_ch21: peripherals.PPI_CH21,
+        ppi_ch22: peripherals.PPI_CH22,
+        ppi_ch23: peripherals.PPI_CH23,
+        ppi_ch24: peripherals.PPI_CH24,
+        ppi_ch25: peripherals.PPI_CH25,
+        ppi_ch26: peripherals.PPI_CH26,
+        ppi_ch27: peripherals.PPI_CH27,
+        ppi_ch28: peripherals.PPI_CH28,
+        ppi_ch29: peripherals.PPI_CH29,
+        ppi_ch30: peripherals.PPI_CH30,
+        ppi_ch31: peripherals.PPI_CH31,
+    });
+    spawner.spawn(mpsl_task(mpsl).unwrap());
+    usb_diag::set_stage(usb_diag::Stage::SoftdeviceEnabled);
+    #[cfg(feature = "status-led")]
+    {
+        startup_red.set_high();
+        startup_green.set_low();
+    }
+
+    // A static-random address derived from the same six bytes as the advertised
+    // name, so the address and the ID a client reads back describe one device.
+    let mut address_seed = device_id;
+    address_seed[5] |= 0xC0;
+    static RESOURCES: static_cell::StaticCell<Resources> = static_cell::StaticCell::new();
+    // The stack has to outlive the runner and peripheral handles borrowed from
+    // it, and the runner is handed to a task — so it is `'static` too, not a
+    // local. `runner()` may be called exactly once, which is why it goes
+    // straight into the spawn.
+    static STACK: static_cell::StaticCell<
+        Stack<'static, SoftdeviceController<'static>, DefaultPacketPool>,
+    > = static_cell::StaticCell::new();
+    let stack = STACK.init(
+        trouble_host::new(controller, RESOURCES.init(Resources::new()))
+            .set_random_address(Address::random(address_seed))
+            .build(),
+    );
+    spawner.spawn(ble_task(stack.runner()).unwrap());
+    let mut peripheral = stack.peripheral();
+
+    let server = Server::new_default(device_name).expect("Progressor GATT registration failed");
+
+    #[cfg(feature = "usb-diag")]
+    {
+        static VBUS: static_cell::StaticCell<SoftwareVbusDetect> = static_cell::StaticCell::new();
+        let vbus: &'static SoftwareVbusDetect =
+            VBUS.init(SoftwareVbusDetect::new(initial_vbus.0, initial_vbus.1));
+        spawner.spawn(usb_diag::vbus_poll_task(vbus, initial_vbus).unwrap());
+        // MPSL stops HFXO whenever the radio is idle; USBD cannot run without
+        // it, so the console holds a request open for the life of the program.
+        usb_diag::hold_hfclk_for_usb(mpsl).await;
+        let driver = embassy_nrf::usb::Driver::new(peripherals.USBD, Irqs, vbus);
+        usb_diag::start(spawner, driver, device_name).expect("USB console task");
+        spawner.spawn(usb_diag::watchdog_task().unwrap());
+    }
+    usb_diag::set_stage(usb_diag::Stage::UsbStarted);
+    #[cfg(feature = "usb-diag")]
+    diag!(
+        "boot: vbus detected={} ready={}",
+        initial_vbus.0,
+        initial_vbus.1
+    );
+
+    diag!(
+        "boot: crimpdeq {} ({})",
+        device_name,
+        env!("DEVICE_VERSION_NUMBER")
+    );
+    diag!(
+        "boot: reset reason {}, previous boot reached stage {} ({})",
+        usb_diag::reset_reason().describe(),
+        usb_diag::previous_stage() as u8,
+        usb_diag::previous_stage().describe()
+    );
+    diag!(
+        "boot: sensor={} adc={}Hz report={}Hz ratio={} samples/packet={}",
+        sensor::SENSOR_NAME,
+        ADC_RATE_HZ,
+        REPORT_RATE_HZ,
+        DECIMATION_RATIO,
+        SAMPLES_PER_PACKET
+    );
+
+    // A boot that panicked or hung comes back here. Running the console and
+    // nothing else keeps the path that accepts `dfu` independent of whatever
+    // broke, which is the whole point: a board that cannot boot must still be
+    // flashable without touching it.
+    if let usb_diag::BootDecision::SafeMode(reason) = boot {
+        match reason {
+            usb_diag::SafeModeReason::Panic => {
+                diag!("SAFE MODE: the previous boot panicked");
+                if let Some(report) = usb_diag::crash_report() {
+                    diag!("panic: {}", report);
+                }
+            }
+            usb_diag::SafeModeReason::Hang => diag!(
+                "SAFE MODE: the previous boot never finished initializing (hang or reset \
+                 mid-boot)"
+            ),
+            usb_diag::SafeModeReason::Watchdog => diag!(
+                "SAFE MODE: the watchdog fired — the previous boot stopped executing \
+                 {}",
+                usb_diag::previous_stage().describe()
+            ),
+        }
+        diag!("SAFE MODE: send 'dfu' to flash, or 'clear' to try booting again");
+        #[cfg(feature = "status-led")]
+        {
+            safe_mode_forever(
+                &mut startup_red,
+                &mut startup_green,
+                &mut startup_blue,
+                reason,
+            )
+            .await
+        }
+        #[cfg(not(feature = "status-led"))]
+        {
+            core::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    // Now that interrupts and timers work, give a monitor opened right after
+    // flashing a moment to attach before the rest of startup scrolls past.
+    #[cfg(feature = "usb-diag")]
+    {
+        let attached = usb_diag::wait_for_host(Duration::from_secs(3)).await;
+        diag!(
+            "boot: host {} attached",
+            if attached { "is" } else { "is not" }
+        );
+    }
+
+    embassy_futures::yield_now().await;
+    usb_diag::set_stage(usb_diag::Stage::GattRegistered);
+    diag!("boot: GATT server registered, BLE host running");
+
+    #[cfg(feature = "status-led")]
+    {
+        startup_green.set_high();
+        startup_blue.set_low();
+    }
+
+    // Only the page immediately below the factory bootloader is exposed to
+    // calibration code; memory.x reserves it from the application image.
+    let flash = storage::FlashStorage::new();
 
     // Construct the selected load-cell driver. The board module names the GPIOs;
     // the sensor module resolves `Sensor` to the concrete driver.
     #[cfg(feature = "sensor-hx711")]
     let load_cell = {
-        use esp_hal::{
-            delay::Delay,
-            gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
-        };
+        use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
         let clock_pin = Output::new(
             board::hx711_clock_pin!(peripherals),
             Level::Low,
-            OutputConfig::default(),
+            OutputDrive::Standard,
         );
-        let data_pin = Input::new(
-            board::hx711_data_pin!(peripherals),
-            InputConfig::default().with_pull(Pull::None),
-        );
-        sensor::Sensor::new(data_pin, clock_pin, Delay::new(), flash)
+        let data_pin = Input::new(board::hx711_data_pin!(peripherals), Pull::None);
+        sensor::Sensor::new(data_pin, clock_pin, embassy_time::Delay, flash)
     };
     #[cfg(feature = "sensor-nau7802")]
     let load_cell = {
-        use esp_hal::i2c::master::{Config as I2cConfig, I2c};
-        let i2c = I2c::new(peripherals.I2C0, I2cConfig::default())
-            .unwrap()
-            .with_sda(board::i2c_sda!(peripherals))
-            .with_scl(board::i2c_scl!(peripherals))
-            .into_async();
+        let i2c_buffer = mk_static!([u8; 16], [0u8; 16]);
+        let i2c = embassy_nrf::twim::Twim::new(
+            peripherals.TWISPI0,
+            Irqs,
+            board::i2c_sda!(peripherals),
+            board::i2c_scl!(peripherals),
+            embassy_nrf::twim::Config::default(),
+            i2c_buffer,
+        );
         sensor::Sensor::new(
             i2c,
             embassy_time::Delay,
             crimpdeq_core::sensor::nau7802::DEFAULT_ADDRESS,
             sensor::NAU_CONFIG,
             flash,
-            FlashStorage::SECTOR_SIZE,
+            storage::FlashStorage::SECTOR_SIZE,
         )
         .await
         .expect("NAU7802 initialization failed")
     };
     #[cfg(feature = "sensor-ads1220")]
     let load_cell = {
-        use embedded_hal_bus::spi::ExclusiveDevice;
-        use esp_hal::{
-            gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
-            spi::{
-                Mode,
-                master::{Config as SpiConfig, Spi},
-            },
-            time::Rate,
+        use embassy_nrf::{
+            gpio::{Input, Level, Output, OutputDrive, Pull},
+            spim::{Config as SpiConfig, Frequency, MODE_1, Spim},
         };
-        let spi_bus = Spi::new(
-            peripherals.SPI2,
-            SpiConfig::default()
-                .with_frequency(Rate::from_mhz(1))
-                .with_mode(Mode::_1),
-        )
-        .unwrap()
-        .with_sck(board::spi_sck!(peripherals))
-        .with_mosi(board::spi_mosi!(peripherals))
-        .with_miso(board::spi_miso!(peripherals))
-        .into_async();
+        use embedded_hal_bus::spi::ExclusiveDevice;
+        let mut spi_config = SpiConfig::default();
+        spi_config.frequency = Frequency::M1;
+        spi_config.mode = MODE_1;
+        let spi_bus = Spim::new(
+            peripherals.SPI3,
+            Irqs,
+            board::spi_sck!(peripherals),
+            board::spi_miso!(peripherals),
+            board::spi_mosi!(peripherals),
+            spi_config,
+        );
         let cs = Output::new(
             board::spi_cs!(peripherals),
             Level::High,
-            OutputConfig::default(),
+            OutputDrive::Standard,
         );
         let spi_device = ExclusiveDevice::new(spi_bus, cs, embassy_time::Delay).unwrap();
-        let drdy = Input::new(
-            board::ads_drdy!(peripherals),
-            InputConfig::default().with_pull(Pull::Up),
-        );
+        let drdy = Input::new(board::ads_drdy!(peripherals), Pull::Up);
         sensor::Sensor::new(
             spi_device,
             drdy,
             embassy_time::Delay,
             sensor::ADS_CONFIG,
             flash,
-            FlashStorage::SECTOR_SIZE,
+            storage::FlashStorage::SECTOR_SIZE,
         )
         .await
         .expect("ADS1220 initialization failed")
@@ -213,7 +565,7 @@ async fn main(spawner: Spawner) -> ! {
         sensor::STARTUP_WAVEFORM,
         ADC_RATE_HZ,
         flash,
-        FlashStorage::SECTOR_SIZE,
+        storage::FlashStorage::SECTOR_SIZE,
     ));
 
     // Announce the pipeline once, loudly. The test-mode banner is logged at
@@ -245,71 +597,45 @@ async fn main(spawner: Spawner) -> ! {
         );
     }
 
-    // Initialize RTC
-    let rtc = Rtc::new(peripherals.LPWR);
-
-    // Initialize battery voltage reading (board module names the ADC GPIO)
-    let mut adc_config = AdcConfig::new();
-    let analog_pin = board::battery_gpio!(peripherals);
-    let battery_pin =
-        adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(analog_pin, Attenuation::_11dB);
-    let battery_adc = Adc::new(peripherals.ADC1, adc_config).into_async();
+    // The XIAO's battery divider is enabled by holding P0.14 low. P0.31 is
+    // AIN7_BAT; 12-bit SAADC with the internal reference and 1/6 gain has a
+    // 3.6 V input range.
+    let battery_enable = embassy_nrf::gpio::Output::new(
+        board::battery_enable_pin!(peripherals),
+        embassy_nrf::gpio::Level::Low,
+        embassy_nrf::gpio::OutputDrive::Standard,
+    );
+    let mut battery_channel = ChannelConfig::single_ended(board::battery_gpio!(peripherals));
+    battery_channel.reference = saadc::Reference::Internal;
+    battery_channel.gain = saadc::Gain::Gain1_6;
+    let mut battery_config = SaadcConfig::default();
+    battery_config.resolution = saadc::Resolution::_12bit;
+    battery_config.oversample = saadc::Oversample::Over8x;
+    let battery_adc = Saadc::new(peripherals.SAADC, Irqs, battery_config, [battery_channel]);
+    usb_diag::set_stage(usb_diag::Stage::SensorsReady);
+    diag!("boot: sensor and battery ADC initialized");
 
     // Resolve this device's identity once, and derive everything from it.
     //
     // `DEVICE_ID` is a build variable that ships as a placeholder — twelve
     // identical nibbles, the same on every unconfigured board. When it is left
-    // at that (or is malformed) the chip's own eFuse MAC is used instead, which
+    // at that (or is malformed) the chip's own FICR device ID is used instead, which
     // is unique per board and is what a real product would use as its serial.
     //
     // The advertised name is then formatted from the same value, so the name and
     // the ID a client reads back describe the same device. They disagreed before:
     // the name said 7125 while the ID said AAAAAAAAAAAA, which is exactly the
     // kind of inconsistency an app can reject a device over.
-    let device_id = crimpdeq_core::progressor::parse_device_id(env!("DEVICE_ID"))
-        .filter(|id| !crimpdeq_core::progressor::is_placeholder_device_id(id))
-        .unwrap_or_else(|| {
-            let mac = esp_hal::efuse::base_mac_address();
-            let mut id = [0u8; crimpdeq_core::progressor::DEVICE_ID_SIZE];
-            id.copy_from_slice(mac.as_bytes());
-            id
-        });
-    critical_section::with(|cs| {
-        DEVICE_STATE.borrow_ref_mut(cs).device_id = device_id;
-    });
-
-    let name_buffer = mk_static!(
-        [u8; crimpdeq_core::progressor::DEVICE_NAME_SIZE],
-        [0u8; crimpdeq_core::progressor::DEVICE_NAME_SIZE]
-    );
-    let device_name = crimpdeq_core::progressor::format_device_name(&device_id, name_buffer);
-    info!("Device: {} (id {:02x})", device_name, device_id);
-
-    // The BLE address is the device ID, marked static-random as the spec requires
-    // (the two most significant bits of the most significant byte both set).
-    let mut address_seed = device_id;
-    address_seed[5] |= 0xC0;
-    let address: Address = Address::random(address_seed);
-    let mut resources: HostResources<
-        DefaultPacketPool,
-        CONNECTIONS_MAX,
-        L2CAP_CHANNELS_MAX,
-        L2CAP_MTU,
-    > = HostResources::new();
-    let stack = trouble_host::new(controller, &mut resources).set_random_address(address);
-    let Host {
-        mut peripheral,
-        runner,
-        ..
-    } = stack.build();
+    // Identity and the S140 GATT server were initialized before the sensors so
+    // the SoftDevice event task could start as early as possible.
+    #[cfg(feature = "status-led")]
+    {
+        startup_red.set_high();
+        startup_green.set_high();
+        startup_blue.set_high();
+    }
 
     info!("Starting advertising and GATT service");
-    let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-        name: device_name,
-        appearance: &appearance::UNKNOWN,
-    }))
-    .unwrap();
-
     // Data point channels for communication between tasks
     let channels = mk_static!(DataPointChannels, DataPointChannels::new());
 
@@ -320,101 +646,119 @@ async fn main(spawner: Spawner) -> ! {
 
     // Spawn tasks
     spawner.spawn(measurement_task(channels, load_cell).unwrap());
-    spawner.spawn(battery_voltage_task(battery_adc, battery_pin, channels).unwrap());
-    spawner.spawn(deep_sleep_task(rtc).unwrap());
+    spawner.spawn(battery_voltage_task(battery_adc, battery_enable, channels).unwrap());
+    spawner.spawn(deep_sleep_task().unwrap());
 
-    // The status LED is optional; a failure to claim RMT must not stop the
-    // firmware doing its actual job.
+    // The optional status display drives both the external D6 addressable LED
+    // and the XIAO's built-in RGB LED.
     #[cfg(feature = "status-led")]
     {
-        let led = status_led::StatusLed::new(
-            peripherals.RMT,
-            board::status_led_pin!(peripherals),
+        drop(startup_red);
+        drop(startup_green);
+        drop(startup_blue);
+        let status_led = status_led::StatusLed::new(
+            peripherals.PWM0,
+            board::status_led_data_pin!(peripherals),
+            peripherals.PWM1,
+            board::status_led_red_pin!(peripherals),
+            board::status_led_green_pin!(peripherals),
+            board::status_led_blue_pin!(peripherals),
             cfg!(feature = "test-mode"),
         );
-        match led {
-            Some(led) => spawner.spawn(status_led_task(led).unwrap()),
-            None => warn!("Status LED unavailable; continuing without it"),
-        }
+        spawner.spawn(status_led_task(status_led).unwrap());
+        diag!("boot: status LED task started");
     }
 
-    let _ = join(ble_task(runner), async {
-        loop {
-            match advertise(device_name, &mut peripheral, &server).await {
-                Ok(conn) => {
-                    info!("BLE connection established");
+    // Initialization is complete: disarm hang detection so the next reset boots
+    // the application rather than safe mode.
+    usb_diag::set_stage(usb_diag::Stage::Advertising);
+    usb_diag::boot_completed();
+    diag!("boot: complete, advertising as {}", device_name);
 
-                    let params = trouble_host::prelude::RequestedConnParams {
-                        min_connection_interval: Duration::from_millis(15),
-                        max_connection_interval: Duration::from_millis(45),
-                        max_latency: 0,
-                        min_event_length: Duration::from_millis(0),
-                        max_event_length: Duration::from_millis(0),
-                        supervision_timeout: Duration::from_millis(4000),
-                    };
-                    if let Err(e) = conn.raw().update_connection_params(&stack, &params).await {
-                        warn!(
-                            "Failed to request connection params: {:?}",
-                            defmt::Debug2Format(&e)
-                        );
-                    }
+    let mut adv_data = [0u8; 31];
+    let adv_len = advertising_data(device_name, &mut adv_data);
+    let mut scan_data = [0u8; 31];
+    let scan_len = scan_response_data(&mut scan_data);
 
-                    channels.clear();
-                    critical_section::with(|cs| {
-                        DEVICE_STATE.borrow_ref_mut(cs).on_ble_connected();
-                    });
-                    // Run until either task ends, then return to advertising.
-                    //
-                    // Which one ended matters and used to be discarded. `select`
-                    // completes on *either* future, and the loop then drops the
-                    // connection — so an early return in the notification path
-                    // tears down a link the central still considers healthy, and
-                    // from the outside that is indistinguishable from the client
-                    // disconnecting. Naming the arm is what separates "the app
-                    // went away" from "we hung up on it".
-                    match select(
-                        gatt_events_task(&server, &conn, channels),
-                        data_processing_task(&server, &conn, channels),
-                    )
-                    .await
-                    {
-                        Either::First(_) => info!("Link ended: GATT event task returned"),
-                        Either::Second(_) => {
-                            warn!("Link ended: notification task returned — we dropped the link")
-                        }
-                    }
-                    channels.clear();
-                    critical_section::with(|cs| {
-                        let mut state = DEVICE_STATE.borrow_ref_mut(cs);
-                        state.stop_measurement();
-                        state.on_ble_disconnected();
-                        // Info, not debug: this pairs with "BLE connection
-                        // established" above, and the two together are how a
-                        // flapping link is diagnosed. Hiding the closing half
-                        // behind debug meant a capture showed six connections
-                        // and no disconnections, which reads as six clients.
-                        info!("BLE connection closed, inactivity timer restarted");
-                    });
-                }
-                Err(e) => {
-                    panic!("BLE error: {:?}", e);
-                }
+    loop {
+        let advertiser = match peripheral
+            .advertise(
+                &AdvertisementParameters::default(),
+                Advertisement::ConnectableScannableUndirected {
+                    adv_data: &adv_data[..adv_len],
+                    scan_data: &scan_data[..scan_len],
+                },
+            )
+            .await
+        {
+            Ok(advertiser) => advertiser,
+            Err(error) => {
+                error!("BLE advertising error: {:?}", defmt::Debug2Format(&error));
+                diag!("ble: advertising error, retrying");
+                Timer::after(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+
+        let conn = match advertiser.accept().await {
+            Ok(conn) => conn,
+            Err(error) => {
+                error!("BLE accept error: {:?}", defmt::Debug2Format(&error));
+                continue;
+            }
+        };
+        let conn = match conn.with_attribute_server(&server) {
+            Ok(conn) => conn,
+            Err(error) => {
+                error!("Attribute server error: {:?}", defmt::Debug2Format(&error));
+                continue;
+            }
+        };
+
+        info!("BLE connection established");
+        diag!("ble: connected");
+        channels.clear();
+        critical_section::with(|cs| {
+            DEVICE_STATE.borrow_ref_mut(cs).on_ble_connected();
+        });
+
+        // Run until either task ends, then return to advertising.
+        //
+        // Which one ended matters and used to be discarded. `select`
+        // completes on *either* future, and the loop then drops the
+        // connection — so an early return in the notification path
+        // tears down a link the central still considers healthy, and
+        // from the outside that is indistinguishable from the client
+        // disconnecting. Naming the arm is what separates "the app
+        // went away" from "we hung up on it".
+        match select(
+            gatt_events_task(&conn, channels),
+            data_processing_task(&server, &conn, channels),
+        )
+        .await
+        {
+            Either::First(_) => {
+                info!("Link ended: GATT event task returned");
+                diag!("ble: disconnected (GATT event task returned)");
+            }
+            Either::Second(_) => {
+                warn!("Link ended: notification task returned — we dropped the link");
+                diag!("ble: disconnected (we dropped the link)");
             }
         }
-    })
-    .await;
 
-    // Idle loop
-    loop {
-        Timer::after(Duration::from_millis(50)).await;
-    }
-}
-
-async fn ble_task<C: Controller, P: PacketPool>(mut runner: Runner<'_, C, P>) {
-    loop {
-        if let Err(e) = runner.run().await {
-            panic!("BLE error: {:?}", e);
-        }
+        channels.clear();
+        critical_section::with(|cs| {
+            let mut state = DEVICE_STATE.borrow_ref_mut(cs);
+            state.stop_measurement();
+            state.on_ble_disconnected();
+            // Info, not debug: this pairs with "BLE connection
+            // established" above, and the two together are how a
+            // flapping link is diagnosed. Hiding the closing half
+            // behind debug meant a capture showed six connections
+            // and no disconnections, which reads as six clients.
+            info!("BLE connection closed, inactivity timer restarted");
+        });
     }
 }
 
@@ -475,7 +819,7 @@ async fn status_led_task(mut led: status_led::StatusLed<'static>) {
 }
 
 #[embassy_executor::task]
-async fn deep_sleep_task(mut rtc: Rtc<'static>) {
+async fn deep_sleep_task() {
     const IDLE_TIMEOUT_MS: u32 = 4 * 60 * 1000; // 4 minutes
 
     loop {
@@ -499,10 +843,9 @@ async fn deep_sleep_task(mut rtc: Rtc<'static>) {
                     );
 
                     if inactivity_ms >= IDLE_TIMEOUT_MS {
-                        // Test mode does not strand itself. `sleep_deep(&[])`
-                        // arms no wake source and takes USB Serial/JTAG down
-                        // with it, so an idle bench board vanishes from the air
-                        // *and* from the debugger until a human presses reset.
+                        // Test mode does not strand itself. System OFF arms no
+                        // GPIO wake source here, so an idle bench board vanishes
+                        // from the air until reset, SWD, or a power cycle.
                         // Same reasoning as the battery concession: on a board
                         // that exists to be tested, a sleep nobody asked for
                         // costs a physical unplug. A client's explicit Shutdown
@@ -531,9 +874,20 @@ async fn deep_sleep_task(mut rtc: Rtc<'static>) {
                 );
             }
             SleepState::Ready(reason) => {
-                info!("Entering deep sleep: {:?}", reason);
+                info!("Entering nRF System OFF: {:?}", reason);
+                storage::flush_pending().await;
                 Timer::after(Duration::from_millis(20)).await;
-                rtc.sleep_deep(&[]);
+                // `POWER` is the application's again, so System OFF is a plain
+                // register write. Under S140 this had to be a supervisor call.
+                embassy_nrf::pac::POWER
+                    .systemoff()
+                    .write(|register| register.set_systemoff(true));
+                // With a debugger attached Nordic may emulate system-off and
+                // return. Never resume normal firmware from the half-shut-down
+                // state.
+                loop {
+                    cortex_m::asm::wfe();
+                }
             }
         }
 
@@ -543,28 +897,25 @@ async fn deep_sleep_task(mut rtc: Rtc<'static>) {
 
 #[embassy_executor::task]
 async fn battery_voltage_task(
-    mut adc: Adc<'static, peripherals::ADC1<'static>, Async>,
-    mut pin: AdcPin<
-        board::BatteryGpio<'static>,
-        peripherals::ADC1<'static>,
-        AdcCalCurve<peripherals::ADC1<'static>>,
-    >,
+    mut adc: Saadc<'static, 1>,
+    _enable: embassy_nrf::gpio::Output<'static>,
     channels: &'static DataPointChannels,
 ) {
     let mut low_battery = crimpdeq_core::battery::LowBatteryMonitor::new();
 
     loop {
         // Read the battery voltage 20 times and average the results
-        let mut adc_voltage_mv: u32 = 0;
+        let mut adc_total: i32 = 0;
+        let mut sample = [0i16; 1];
         for _ in 0..20 {
-            adc_voltage_mv += adc.read_oneshot(&mut pin).await as u32;
+            adc.sample(&mut sample).await;
+            adc_total += sample[0] as i32;
             Timer::after(Duration::from_millis(10)).await;
         }
-        let adc_voltage_mv = (adc_voltage_mv / 20) as u16;
-        debug!("ADC voltage: {:?}", adc_voltage_mv);
+        let adc_raw = (adc_total / 20) as i16;
+        debug!("SAADC battery raw: {:?}", adc_raw);
 
-        // Calculate battery voltage through the on-board resistor divider.
-        let battery_voltage_mv = crimpdeq_core::battery::battery_mv_from_adc(adc_voltage_mv as u32);
+        let battery_voltage_mv = crimpdeq_core::battery::xiao_nrf52840_battery_mv(adc_raw);
 
         // A test-mode board is a bench board, and a bench board usually has no
         // pack: the divider input floats and reports a couple of hundred
@@ -606,8 +957,7 @@ async fn battery_voltage_task(
             // A test-mode build has a simulated load cell, which means it is on a
             // bench, which means the divider input is very likely floating rather
             // than reading a pack. Powering down on that reading costs a physical
-            // unplug — deep sleep arms no wake source and takes USB Serial/JTAG
-            // down with it — so the warning is emitted and the shutdown is not.
+            // reset or power cycle, so the warning is emitted and the shutdown is not.
             #[cfg(not(feature = "test-mode"))]
             {
                 // Let the notification task drain before the device sleeps.
@@ -1008,102 +1358,115 @@ async fn notify_calibration_factor(channels: &'static DataPointChannels, calibra
         .await;
 }
 
-/// Stream Events until the connection closes.
+/// Serve GATT traffic for one connection, until it ends.
 ///
-/// This function will handle the GATT events and process them.
-/// This is how we interact with read and write requests.
-async fn gatt_events_task<P: PacketPool>(
-    server: &Server<'_>,
-    conn: &GattConnection<'_, '_, P>,
+/// TrouBLE delivers writes as awaited events rather than the SoftDevice's
+/// synchronous callback, so this is an ordinary async loop — but the protocol
+/// handling below is unchanged, including the rule that a command's answer goes
+/// on the *control* queue, never the lossy measurement one.
+async fn gatt_events_task(
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
     channels: &'static DataPointChannels,
-) -> Result<(), Error> {
-    let control_point = server.progressor.control_point;
-    loop {
+) {
+    let reason = loop {
         match conn.next().await {
-            GattConnectionEvent::Disconnected { reason } => {
-                info!("Device disconnected: {:?}", reason);
-                break;
-            }
+            GattConnectionEvent::Disconnected { reason } => break reason,
             GattConnectionEvent::Gatt { event } => {
-                let immediate_response = if let GattEvent::Write(write_event) = &event
-                    && write_event.handle() == control_point.handle
-                {
-                    let cmd_data = write_event.data();
-                    match cmd_data.first().copied() {
-                        Some(op_code_byte) => match ControlOpCode::from_byte(op_code_byte) {
-                            Some(op_code) => {
-                                info!(
-                                    "Control Point Received: {:?}",
-                                    defmt::Debug2Format(&op_code)
-                                );
-                                critical_section::with(|cs| {
-                                    let mut device_state = DEVICE_STATE.borrow_ref_mut(cs);
-                                    if op_code.counts_as_activity() {
-                                        device_state.record_activity();
-                                    }
-                                    progressor::process(op_code, cmd_data, &mut device_state)
-                                })
-                            }
-                            None => {
-                                critical_section::with(|cs| {
-                                    DEVICE_STATE.borrow_ref_mut(cs).record_activity();
-                                });
-                                warn!("Ignoring unsupported OpCode: {:#x}", op_code_byte);
-                                None
-                            }
-                        },
-                        None => {
-                            critical_section::with(|cs| {
-                                DEVICE_STATE.borrow_ref_mut(cs).record_activity();
-                            });
-                            warn!("Control Point write with empty payload");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                // Ensure reply is sent
-                if let Ok(reply) = event.accept() {
-                    reply.send().await;
-                } else {
-                    warn!("Error sending response");
+                if let GattEvent::Write(write) = &event {
+                    // `with_data` lends the payload for the duration of the
+                    // closure rather than handing out a reference: the bytes
+                    // live in the connection's packet, which is recycled as
+                    // soon as the event is accepted below.
+                    write.with_data(|_offset, data| handle_control_write(data, channels));
                 }
-
-                if let Some(response) = immediate_response {
-                    response.send(channels).await;
+                // Accept before the reply is queued: the ATT response and the
+                // notification are separate transactions, and holding the
+                // former until the latter is ready would stall the link.
+                match event.accept() {
+                    Ok(reply) => reply.send().await,
+                    Err(error) => warn!("GATT reply failed: {:?}", defmt::Debug2Format(&error)),
                 }
             }
             _ => {}
         }
-    }
+    };
 
-    info!("BLE task finished");
+    info!("Device disconnected: {:?}", defmt::Debug2Format(&reason));
     critical_section::with(|cs| {
-        let mut device_state = DEVICE_STATE.borrow_ref_mut(cs);
-        device_state.stop_measurement();
+        DEVICE_STATE.borrow_ref_mut(cs).stop_measurement();
     });
-
-    Ok(())
 }
 
-/// Process data and send notifications to the client
-async fn data_processing_task<P: PacketPool>(
+/// Decode one Control Point write and queue whatever it should answer with.
+fn handle_control_write(cmd_data: &[u8], channels: &'static DataPointChannels) {
+    let immediate_response = match cmd_data.first().copied() {
+        Some(op_code_byte) => match ControlOpCode::from_byte(op_code_byte) {
+            Some(op_code) => {
+                info!(
+                    "Control Point Received: {:?}",
+                    defmt::Debug2Format(&op_code)
+                );
+                critical_section::with(|cs| {
+                    let mut device_state = DEVICE_STATE.borrow_ref_mut(cs);
+                    if op_code.counts_as_activity() {
+                        device_state.record_activity();
+                    }
+                    progressor::process(op_code, cmd_data, &mut device_state)
+                })
+            }
+            None => {
+                critical_section::with(|cs| {
+                    DEVICE_STATE.borrow_ref_mut(cs).record_activity();
+                });
+                warn!("Ignoring unsupported OpCode: {:#x}", op_code_byte);
+                None
+            }
+        },
+        None => {
+            critical_section::with(|cs| {
+                DEVICE_STATE.borrow_ref_mut(cs).record_activity();
+            });
+            warn!("Control Point write with empty payload");
+            None
+        }
+    };
+
+    // The dedicated control queue keeps a command's answer separate from lossy
+    // measurement traffic, so a battery reply cannot be evicted by a backlog.
+    if let Some(response) = immediate_response
+        && channels.control.try_send(response).is_err()
+    {
+        error!("Control response queue full");
+    }
+}
+
+/// Drain both queues into notifications for as long as the link lives.
+async fn data_processing_task(
     server: &Server<'_>,
-    conn: &GattConnection<'_, '_, P>,
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
     channels: &'static DataPointChannels,
 ) {
-    let data_point_handle = &server.progressor.data_point;
-
     loop {
         let data_point = channels.receive().await;
         debug!("Sending Data Point: {:?}", data_point);
 
-        // Send notification with the data packet
-        if let Err(e) = data_point_handle.notify(conn, &data_point).await {
-            info!("Error sending Data Point: {:?}", defmt::Debug2Format(&e));
-            break;
+        // `store: false` — the data point is notify-only, never read, so
+        // writing each packet back into the attribute table would be pure
+        // overhead at up to 45 notifications a second.
+        if let Err(error) = server
+            .progressor
+            .data_point
+            .notify(conn, &data_point, false)
+            .await
+        {
+            // Unlike S140 there is no separate "out of resources" status to
+            // back off on — TrouBLE applies backpressure by awaiting — so any
+            // error here means the link is gone.
+            warn!(
+                "Data notification failed: {:?}",
+                defmt::Debug2Format(&error)
+            );
+            return;
         }
     }
 }

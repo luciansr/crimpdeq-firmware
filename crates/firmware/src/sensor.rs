@@ -33,7 +33,7 @@ compile_error!("Select exactly one sensor-* feature, not several");
 compile_error!(
     "test-mode replaces the sensor and cannot be combined with a sensor-* feature. \
      Build it with --no-default-features, e.g. \
-     --features board-xiao-esp32c3,test-mode"
+     --features board-xiao-nrf52840,test-mode"
 );
 
 /// Number of samples packed into each BLE weight-measurement packet.
@@ -41,6 +41,19 @@ compile_error!(
 /// Re-exported from [`crate::rates`], where it is derived from the **report**
 /// rate rather than the ADC rate.
 pub use crate::rates::SAMPLES_PER_PACKET;
+
+/// Which converter this build talks to, for startup logs.
+///
+/// A mocked build and a real one are otherwise indistinguishable in a capture,
+/// and mistaking one for the other is how synthetic numbers get believed.
+#[cfg(feature = "test-mode")]
+pub const SENSOR_NAME: &str = "MOCK (test-mode)";
+#[cfg(all(feature = "sensor-hx711", not(feature = "test-mode")))]
+pub const SENSOR_NAME: &str = "HX711";
+#[cfg(all(feature = "sensor-nau7802", not(feature = "test-mode")))]
+pub const SENSOR_NAME: &str = "NAU7802";
+#[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
+pub const SENSOR_NAME: &str = "ADS1220";
 
 /// The selected load-cell driver (HX711 by default).
 #[cfg(all(feature = "sensor-hx711", not(feature = "test-mode")))]
@@ -66,9 +79,9 @@ mod nau {
     };
 
     pub type Sensor<'d> = Nau7802<
-        esp_hal::i2c::master::I2c<'d, esp_hal::Async>,
+        embassy_nrf::twim::Twim<'d, embassy_nrf::peripherals::TWISPI0>,
         embassy_time::Delay,
-        esp_storage::FlashStorage<'d>,
+        crate::storage::FlashStorage,
     >;
 }
 
@@ -82,12 +95,12 @@ mod ads {
     compile_error!("Select at most one ADS1220 rate (ads-rate-90 or ads-rate-1000)");
 
     use crimpdeq_core::sensor::ads1220::{Ads1220, Config, Gain, SampleRate};
-    use embedded_hal_bus::spi::ExclusiveDevice;
-    use esp_hal::{
-        Async,
+    use embassy_nrf::{
         gpio::{Input, Output},
-        spi::master::Spi,
+        peripherals,
+        spim::Spim,
     };
+    use embedded_hal_bus::spi::ExclusiveDevice;
 
     #[cfg(feature = "ads-rate-1000")]
     pub const CONFIG: Config = Config {
@@ -101,10 +114,11 @@ mod ads {
     };
 
     /// SPI bus + software chip-select wrapped as an `embedded-hal` SPI device.
-    pub type SpiDev<'d> = ExclusiveDevice<Spi<'d, Async>, Output<'d>, embassy_time::Delay>;
+    pub type SpiDev<'d> =
+        ExclusiveDevice<Spim<'d, peripherals::SPI3>, Output<'d>, embassy_time::Delay>;
 
     pub type Sensor<'d> =
-        Ads1220<SpiDev<'d>, Input<'d>, embassy_time::Delay, esp_storage::FlashStorage<'d>>;
+        Ads1220<SpiDev<'d>, Input<'d>, embassy_time::Delay, crate::storage::FlashStorage>;
 }
 
 #[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
@@ -189,12 +203,18 @@ mod mock {
     /// [`ADC_RATE_HZ`]. Used bare, the mock returns instantly and turns that loop
     /// into an `await`-free spin that starves every other task. See
     /// [`crimpdeq_core::sensor::paced`] for the full account and the tests.
-    pub struct MockSensor<'d>(Paced<MockLoadCell<esp_storage::FlashStorage<'d>>, TimerPacer>);
+    pub struct MockSensor<'d>(
+        Paced<MockLoadCell<crate::storage::FlashStorage>, TimerPacer>,
+        core::marker::PhantomData<&'d ()>,
+    );
 
     impl<'d> MockSensor<'d> {
         /// Wrap a mock, pacing it at the compile-time acquisition rate.
-        pub fn new(inner: MockLoadCell<esp_storage::FlashStorage<'d>>) -> Self {
-            Self(Paced::new(inner, TimerPacer::at_adc_rate()))
+        pub fn new(inner: MockLoadCell<crate::storage::FlashStorage>) -> Self {
+            Self(
+                Paced::new(inner, TimerPacer::at_adc_rate()),
+                core::marker::PhantomData,
+            )
         }
 
         /// The waveform currently being generated.
@@ -209,7 +229,7 @@ mod mock {
     }
 
     impl LoadCell for MockSensor<'_> {
-        type Error = <MockLoadCell<esp_storage::FlashStorage<'static>> as LoadCell>::Error;
+        type Error = <MockLoadCell<crate::storage::FlashStorage> as LoadCell>::Error;
 
         async fn read_raw(&mut self) -> Result<i32, Self::Error> {
             self.0.read_raw().await

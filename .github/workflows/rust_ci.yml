@@ -69,9 +69,8 @@ jobs:
       - name: Clippy
         run: cargo clippy -p crimpdeq-hil --all-targets -- -D warnings
 
-  # Firmware binary for the ESP32-C3. Built from `crates/firmware/`, whose
-  # `.cargo/config.toml` sets the chip target, the linker flags and build-std.
-  # One job per board so each supported wiring keeps compiling.
+  # Firmware binary for the XIAO nRF52840. The local Cargo config selects the
+  # Cortex-M4F target and linker script.
   firmware:
     name: Firmware | ${{ matrix.features }}
     runs-on: ubuntu-latest
@@ -79,27 +78,24 @@ jobs:
       fail-fast: false
       matrix:
         features:
-          # Real sensors, each board and rate.
-          - board-esp32c3-devkit,sensor-hx711
-          - board-xiao-esp32c3,sensor-hx711
-          - board-esp32c3-devkit,sensor-nau7802
-          - board-xiao-esp32c3,sensor-nau7802,nau-rate-320
-          - board-esp32c3-devkit,sensor-ads1220
-          - board-xiao-esp32c3,sensor-ads1220,ads-rate-1000
+          # Real sensors and their supported rates.
+          - board-xiao-nrf52840,sensor-hx711,status-led
+          - board-xiao-nrf52840,sensor-nau7802
+          - board-xiao-nrf52840,sensor-nau7802,nau-rate-320,status-led
+          - board-xiao-nrf52840,sensor-ads1220
+          - board-xiao-nrf52840,sensor-ads1220,ads-rate-1000,status-led
           # Decimation: a report rate below the ADC rate, on real sensors.
-          - board-xiao-esp32c3,sensor-nau7802,nau-rate-320,report-rate-80
-          - board-xiao-esp32c3,sensor-ads1220,ads-rate-1000,report-rate-250
+          - board-xiao-nrf52840,sensor-nau7802,nau-rate-320,report-rate-80
+          - board-xiao-nrf52840,sensor-ads1220,ads-rate-1000,report-rate-250
           # Test mode across the acquisition/report matrix. These are the rows
           # the BLE test client walks, so a build break shows up here first.
-          - board-xiao-esp32c3,test-mode
-          - board-xiao-esp32c3,test-mode,mock-rate-320,report-rate-80
-          - board-xiao-esp32c3,test-mode,mock-rate-250,report-rate-125
-          - board-xiao-esp32c3,test-mode,mock-rate-1000,report-rate-250
-          - board-xiao-esp32c3,test-mode,mock-rate-1000,report-rate-40
-          # Status LED, with and without test mode, on both pin choices.
-          - board-xiao-esp32c3,test-mode,status-led
-          - board-xiao-esp32c3,sensor-hx711,status-led
-          - board-xiao-esp32c3,sensor-hx711,status-led,status-led-gpio2
+          - board-xiao-nrf52840,test-mode
+          - board-xiao-nrf52840,test-mode,mock-rate-320,report-rate-80
+          - board-xiao-nrf52840,test-mode,mock-rate-250,report-rate-125
+          - board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-250
+          - board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-40
+          # Both RGB indicators in test mode; production LED builds are above.
+          - board-xiao-nrf52840,test-mode,status-led
     defaults:
       run:
         working-directory: crates/firmware
@@ -109,15 +105,17 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: nightly
-          target: riscv32imc-unknown-none-elf
-          components: rust-src, clippy
+          toolchain: stable
+          target: thumbv7em-none-eabihf
+          components: clippy
+      - name: Install Nordic binding dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo +nightly build --release --no-default-features --features ${{ matrix.features }}
+        run: cargo build --release --no-default-features --features ${{ matrix.features }}
       - name: Clippy
-        run: cargo +nightly clippy --release --no-default-features --features ${{ matrix.features }} -- -D warnings
+        run: cargo clippy --release --no-default-features --features ${{ matrix.features }} -- -D warnings
 
   # The integer-ratio rule is only useful if it actually rejects bad pairs, so
   # assert that these combinations fail to compile. A guard that silently stops
@@ -134,9 +132,10 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: nightly
-          target: riscv32imc-unknown-none-elf
-          components: rust-src
+          toolchain: stable
+          target: thumbv7em-none-eabihf
+      - name: Install Nordic binding dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
       - name: Assert invalid configurations are rejected
@@ -147,7 +146,7 @@ jobs:
             local features="$1"
             local expected="$2"
             local log
-            log=$(cargo +nightly build --release --no-default-features \
+            log=$(cargo build --release --no-default-features \
                   --features "$features" 2>&1) && {
               echo "FAIL: '$features' built successfully but should have been rejected"
               status=1
@@ -164,28 +163,28 @@ jobs:
           }
 
           # 1000 / 80 = 12.5 — the headline case.
-          expect_failure "board-xiao-esp32c3,test-mode,mock-rate-1000,report-rate-80" \
+          expect_failure "board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-80" \
             "must divide 1000 exactly"
-          expect_failure "board-xiao-esp32c3,sensor-ads1220,ads-rate-1000,report-rate-80" \
+          expect_failure "board-xiao-nrf52840,sensor-ads1220,ads-rate-1000,report-rate-80" \
             "must divide 1000 exactly"
           # 90 Hz has no valid offered report rate at all.
-          expect_failure "board-xiao-esp32c3,sensor-ads1220,report-rate-80" \
+          expect_failure "board-xiao-nrf52840,sensor-ads1220,report-rate-80" \
             "no offered report rate divides 90 exactly"
           # 320 / 250 and 80 / 250 are not integers either.
-          expect_failure "board-xiao-esp32c3,sensor-nau7802,nau-rate-320,report-rate-250" \
+          expect_failure "board-xiao-nrf52840,sensor-nau7802,nau-rate-320,report-rate-250" \
             "must divide 320 exactly"
-          expect_failure "board-xiao-esp32c3,sensor-hx711,report-rate-250" \
+          expect_failure "board-xiao-nrf52840,sensor-hx711,report-rate-250" \
             "must divide 80 exactly"
           # Test mode must not be bolt-on-able to a real sensor.
-          expect_failure "board-xiao-esp32c3,sensor-hx711,test-mode" \
+          expect_failure "board-xiao-nrf52840,sensor-hx711,test-mode" \
             "cannot be combined with a sensor-* feature"
           # Mock rates are meaningless without the mock.
-          expect_failure "board-xiao-esp32c3,sensor-hx711,mock-rate-1000" \
+          expect_failure "board-xiao-nrf52840,sensor-hx711,mock-rate-1000" \
             "only applies to test-mode builds"
           # Mutually exclusive selections.
-          expect_failure "board-xiao-esp32c3,test-mode,report-rate-80,report-rate-40" \
+          expect_failure "board-xiao-nrf52840,test-mode,report-rate-80,report-rate-40" \
             "at most one report-rate-* feature"
-          expect_failure "board-xiao-esp32c3,test-mode,mock-rate-320,mock-rate-1000" \
+          expect_failure "board-xiao-nrf52840,test-mode,mock-rate-320,mock-rate-1000" \
             "at most one mock-rate-* feature"
 
           exit $status

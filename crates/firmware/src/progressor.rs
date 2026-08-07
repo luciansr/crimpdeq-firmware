@@ -3,7 +3,7 @@
 //! The wire format itself — opcode decoding and response encoding — lives in
 //! [`crimpdeq_core::progressor`], where it is host-tested. What stays here is
 //! what genuinely needs this environment: [`DataPoint`], which has to be a local
-//! type because it implements `trouble-host`'s `AsGatt`; the device-state
+//! type because it implements TrouBLE's [`AsGatt`]/[`FromGatt`]; the device-state
 //! machine, which reads the hardware clock; and the `defmt` logging.
 //!
 //! See the [Tindeq API documentation] for the protocol itself.
@@ -15,7 +15,7 @@ use crimpdeq_core::progressor::{DEVICE_ID_SIZE, HEADER_SIZE, Response, parse_cal
 use defmt::{Format, error, info};
 use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
-use esp_hal::time;
+use embassy_time::Instant;
 use trouble_host::types::gatt_traits::{AsGatt, FromGatt, FromGattError};
 
 use crate::rates::DATA_POINT_QUEUE_DEPTH;
@@ -203,7 +203,7 @@ pub struct DeviceState {
     /// This device's Progressor ID.
     ///
     /// Resolved once at boot: the `DEVICE_ID` build variable when it holds a real
-    /// serial, otherwise the chip's own eFuse MAC. Held here rather than read
+    /// serial, otherwise the chip's own FICR device ID. Held here rather than read
     /// from `env!` at the point of use so the advertised name and the reported ID
     /// cannot disagree — they are formatted from this one value.
     pub device_id: [u8; DEVICE_ID_SIZE],
@@ -235,7 +235,7 @@ impl Default for DeviceState {
 
 impl DeviceState {
     fn now_ms() -> u32 {
-        (time::Instant::now().duration_since_epoch()).as_millis() as u32
+        Instant::now().as_millis() as u32
     }
 
     fn cancel_idle_sleep_request(&mut self) {
@@ -466,6 +466,9 @@ impl AsGatt for DataPoint {
 
     fn as_gatt(&self) -> &[u8] {
         let len = (self.length as usize).min(DATA_POINT_MAX_PAYLOAD_SIZE);
+        // `#[repr(C, packed)]` puts the two header bytes ahead of the payload
+        // in exactly the order the Progressor wire format wants, so the packet
+        // is the struct — no serialization step, and no buffer to size wrong.
         unsafe {
             core::slice::from_raw_parts(self as *const DataPoint as *const u8, HEADER_SIZE + len)
         }
@@ -473,18 +476,22 @@ impl AsGatt for DataPoint {
 }
 
 impl FromGatt for DataPoint {
+    /// Returns an error rather than asserting.
+    ///
+    /// The `nrf-softdevice` trait this replaces had an infallible signature, so
+    /// a malformed write from a client could only be handled by panicking —
+    /// which on this board means a reset. TrouBLE lets the length checks fail
+    /// the write instead, which is what a peripheral should do with a client's
+    /// bad packet.
     fn from_gatt(data: &[u8]) -> Result<Self, FromGattError> {
-        if data.len() < HEADER_SIZE || data.len() > Self::MAX_SIZE {
+        if data.len() < HEADER_SIZE || data.len() > <Self as AsGatt>::MAX_SIZE {
             return Err(FromGattError::InvalidLength);
         }
-
-        let response_code = data[0];
         let length = data[1] as usize;
         if length > DATA_POINT_MAX_PAYLOAD_SIZE || data.len() != HEADER_SIZE + length {
             return Err(FromGattError::InvalidLength);
         }
-
-        Ok(DataPoint::new(response_code, data[1], &data[HEADER_SIZE..]))
+        Ok(DataPoint::new(data[0], data[1], &data[HEADER_SIZE..]))
     }
 }
 

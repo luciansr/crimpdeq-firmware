@@ -6,10 +6,9 @@ name    = "crimpdeq"
 version = "0.3.1"
 
 [features]
-default = ["board-esp32c3-devkit", "sensor-hx711"]
+default = ["board-xiao-nrf52840", "sensor-hx711", "status-led", "usb-diag"]
 # Board selection (mutually exclusive; see `src/board.rs`).
-board-esp32c3-devkit = [] # ESP32-C3 DevKit — the original Crimpdeq wiring.
-board-xiao-esp32c3 = []    # Seeed Studio XIAO ESP32-C3.
+board-xiao-nrf52840 = [] # Seeed Studio XIAO nRF52840 / nRF52840 Sense.
 # Sensor selection (mutually exclusive; see `src/sensor.rs`).
 sensor-hx711 = []   # Bit-banged HX711 (upstream default).
 sensor-nau7802 = [] # NAU7802 over I2C.
@@ -46,12 +45,43 @@ report-rate-320 = []
 report-rate-500 = []
 report-rate-1000 = []
 
-# Addressable status LED on the RMT peripheral (see `src/status_led.rs`).
+# USB CDC diagnostics console: live log lines, retained panics, safe mode, and
+# 1200-baud/`dfu` entry into the factory bootloader so flashing needs no button
+# press. Default-on for the nRF52840 bring-up — the board has no USB
+# Serial/JTAG peripheral and no probe is attached, so this is the only way to
+# see what the firmware is doing. It holds HFXO on for USBD, so take it out of
+# `default` before shipping on battery.
+usb-diag = []
+# External D6 WS2812-family LED plus the XIAO's built-in RGB LED.
 status-led = ["crimpdeq-core/status-led"]
-# Drive the LED from GPIO2 (XIAO D0) instead of the GPIO21 (D6) default. GPIO2 is
-# an ESP32-C3 strapping pin that must read high at reset and has no internal
-# pull-up, so this needs an external 10k pull-up to 3V3 — see `docs/hardware/`.
-status-led-gpio2 = []
+# Standalone direct-GPIO onboard RGB cycle used for bench diagnosis.
+led-self-test = []
+# Minimal S140 advertising probe, kept as the control experiment that settled
+# the stack choice. It is the only thing left that pulls in `nrf-softdevice`,
+# and it must be built alone (`--bin sd-probe`): two crates cannot both provide
+# the `critical-section` implementation in one image.
+sd-probe = ["dep:nrf-softdevice"]
+# TrouBLE + nrf-sdc: BLE without the factory SoftDevice, and therefore without
+# the MBR/SoftDevice seam that the S140 path keeps failing in. See
+# `src/bin/trouble_probe.rs`.
+# Minimal TrouBLE advertising probe. The stack itself is no longer optional —
+# it is how the firmware does BLE — so this feature only selects the binary.
+trouble-probe = []
+
+[[bin]]
+name = "led-self-test"
+path = "src/bin/led_self_test.rs"
+required-features = ["led-self-test"]
+
+[[bin]]
+name = "trouble-probe"
+path = "src/bin/trouble_probe.rs"
+required-features = ["trouble-probe"]
+
+[[bin]]
+name = "sd-probe"
+path = "src/bin/sd_probe.rs"
+required-features = ["sd-probe"]
 
 [dependencies]
 # `default-features = false` keeps the mock, the vendor opcode and `libm` out of
@@ -59,37 +89,93 @@ status-led-gpio2 = []
 crimpdeq-core = { path = "../core", default-features = false }
 
 arrayvec = { version = "0.7.6", default-features = false }
-bt-hci = { version = "0.8.1", features = ["defmt"] }
 critical-section = "1.2.0"
+cortex-m = "0.7.7"
+# `set-vtor` is required, not cosmetic. The factory bootloader jumps to the
+# application without pointing VTOR at its vector table, so without this the
+# CPU keeps using whatever table the bootloader left behind: `main` runs, but
+# no interrupt handler of ours is ever reached. Everything that needs an
+# interrupt — USB enumeration, the RTC1 time driver behind every `Timer` and
+# therefore every `await` — silently never completes, while plain GPIO and
+# busy-wait code works perfectly. That asymmetry is what identified it.
+cortex-m-rt = { version = "0.7.5", features = ["set-vtor"] }
 defmt = "1.1.0"
-embassy-executor = { version = "0.10.0", features = ["defmt"] }
+defmt-rtt = "1.1.0"
+embassy-executor = { version = "0.10.0", default-features = false, features = [
+    "defmt",
+    "executor-thread",
+    "platform-cortex-m",
+] }
 embassy-futures = { version = "0.1.2", features = ["defmt"] }
-embassy-sync = { version = "0.7.2", features = ["defmt"] }
+embassy-nrf = { version = "0.11", default-features = false, features = [
+    "defmt",
+    "gpiote",
+    "nrf52840",
+    "rt",
+    "time-driver-rtc1",
+    "unstable-pac",
+] }
+embassy-sync = { version = "0.8", features = ["defmt"] }
 embassy-time = { version = "0.5.1", features = ["defmt"] }
+embassy-usb = { version = "0.6.0", default-features = false, features = ["defmt"] }
 embedded-hal = "1.0.0"
 embedded-hal-bus = { version = "0.3.0", features = ["async"], optional = true }
-esp-alloc = { version = "0.10.0", features = ["defmt"] }
-esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32c3"] }
-esp-hal = { version = "1.1.1", features = ["defmt", "esp32c3", "unstable"] }
-esp-radio = { version = "1.0.0-beta.0", features = [
-    "ble",
+embedded-storage = "0.3.1"
+embedded-storage-async = "0.4.1"
+heapless = "0.9.1"
+# crates.io 0.1.0 still depends on the legacy nrf52840-pac and conflicts with
+# current embassy-nrf's vector table. Pin the official post-PAC-removal source.
+nrf-softdevice = { optional = true, git = "https://github.com/embassy-rs/nrf-softdevice", rev = "b0ac850c0a5a05b8a5aef4f752b48115755b8542", default-features = false, features = [
+    "ble-gatt-server",
+    "ble-peripheral",
+    "critical-section-impl",
     "defmt",
-    "esp-alloc",
-    "esp32c3",
-    "unstable",
+    "macros",
+    "nrf52840",
+    "s140",
 ] }
-esp-rtos = { version = "0.3.0", features = [
-    "defmt",
-    "embassy",
-    "esp-alloc",
-    "esp-radio",
-    "esp32c3",
-] }
-esp-storage = { version = "0.9.0", features = ["defmt", "esp32c3"] }
-panic-rtt-target = { version = "0.2.0", features = ["defmt"] }
-rtt-target = { version = "0.6.2", features = ["defmt"] }
 static_cell = "2.1.1"
-trouble-host = { version = "0.6.0", features = ["defmt"] }
+# Pure-Rust BLE stack over Nordic's SoftDevice *Controller* (a linked library,
+# not the flashed S140 image). This is the combination TrouBLE's own nRF52
+# example uses, and the four move together: `trouble-host` and `nrf-sdc` must
+# agree on `bt-hci`, and both must agree with `embassy-nrf` on `embassy-sync`.
+# `nrf-mpsl`/`nrf-sdc` are redirected to a pinned git revision by the
+# `[patch.crates-io]` block in the workspace root — see the note there, which
+# includes the one-time Windows symlink step.
+#
+# Both nrf-mpsl and nrf-softdevice provide a `critical-section` implementation
+# and only one may be linked per image, which is why `sd-probe` is built as its
+# own binary rather than alongside the firmware.
+bt-hci = { version = "0.9", default-features = false }
+nrf-mpsl = { version = "0.3", default-features = false, features = [
+    "critical-section-impl",
+    "defmt",
+    "nrf52840",
+] }
+# `multirole` (= peripheral + central), even though Crimpdeq is only ever a
+# peripheral. It selects which of Nordic's three prebuilt controller archives is
+# linked, and `trouble-host`'s control runner needs the whole HCI command set
+# regardless of the roles in use: its startup and cancellation paths call
+# `LeCreateConnCancel`, `LeSetScanEnable` and `LeSetExtAdvEnable`
+# unconditionally, and only `libsoftdevice_controller_multirole.a` defines all
+# three. Linking `peripheral` instead compiles cleanly and then fails with three
+# undefined symbols.
+#
+# It costs image size, not behaviour. What the radio actually does is chosen at
+# runtime by the `Builder` in `src/ble.rs`, which asks for advertising and the
+# peripheral role and nothing else.
+nrf-sdc = { version = "0.4", default-features = false, features = [
+    "defmt",
+    "nrf52840",
+    "multirole",
+] }
+trouble-host = { version = "0.7", default-features = false, features = [
+    "defmt",
+    "derive",
+    "gatt",
+    "peripheral",
+    "default-packet-pool",
+] }
 # NOTE: build profiles ([profile.*]) live in the workspace-root Cargo.toml.
 # Cargo ignores profiles declared in a non-root member, so keeping them here
 # would silently drop the firmware's release optimization settings.

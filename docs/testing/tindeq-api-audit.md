@@ -40,9 +40,9 @@ holds the decision, host-tested:
 - **Never below 2000 mV.** An unpopulated divider floats near zero, which is most
   bench boards. Warning there would make the feature noise.
 - **Never on one reading.** Three consecutive low readings are required, ~2 minutes
-  at the task's 45 s cadence. What sits behind the warning is `rtc.sleep_deep(&[])`
-  with no wake source (§2b), so a false positive is not a spurious notification —
-  it is a board that has left USB *and* the air until someone unplugs it. A
+  at the task's 45 s cadence. What sits behind the warning is nRF System OFF
+  without a GPIO wake source (§2b), so a false positive is not a spurious notification.
+  A
   floating input drifts, and drifting *through* the plausible band is not evidence
   of a battery; a discharging cell stays low, a floating pin does not.
 - **No shutdown in `test-mode` builds.** A simulated load cell means a bench board,
@@ -70,17 +70,14 @@ disappear early. Deliberate (battery life), but it is a difference apps can noti
 
 ### 2b. Deep sleep has no wake source — *gap*
 
-`deep_sleep_task` calls `rtc.sleep_deep(&[])` with an **empty wake-source list**,
-so once the device sleeps it cannot wake itself. Only a reset or a power cycle
-brings it back. Deep sleep also powers down the ESP32-C3's USB Serial/JTAG
-peripheral, so a USB-attached board disappears from the bus as well as from the
-air — no probe, no advertising, nothing to reconnect to.
+`deep_sleep_task` enters nRF System OFF without a GPIO wake input, so the device
+wakes only from reset, SWD, or a power cycle. BLE stops, but an external SWD
+probe remains available to reset and reflash the target.
 
 On the shipped product this is defensible: there is a physical switch, and
 flipping it is the power cycle. On a bench board it is painful, and it is the
-single most disruptive thing about running the hardware suite — leave a board
-idle for four minutes between runs and the next one starts against a board that
-is no longer there. `crates/hil` detects the symptom and says so explicitly
+single most disruptive thing about running without a probe — leave a board idle
+for four minutes and it requires reset or power cycling.
 rather than reporting "no debug probes were found".
 
 Predates the current work (`52ca39e`). A timer wake source, or simply not
@@ -153,7 +150,7 @@ contradicted the advertised name — `Progressor_7125` alongside an all-A ID —
 client cross-checking the two saw an inconsistent device. That is the most likely
 reason a phone app rejects one.
 
-The firmware now falls back to the chip's own eFuse MAC whenever `DEVICE_ID` is
+The firmware now falls back to the chip's own FICR device ID whenever `DEVICE_ID` is
 left at the placeholder or is malformed, and formats the advertised name from the
 same value. Name, ID and BLE address are three views of one identity, unique per
 board, and cannot drift apart.

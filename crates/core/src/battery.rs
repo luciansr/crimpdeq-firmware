@@ -9,6 +9,21 @@ pub fn battery_mv_from_adc(adc_mv: u32) -> u32 {
     adc_mv * 43 / 10
 }
 
+/// Convert a 12-bit nRF52840 SAADC reading from the XIAO's built-in battery
+/// divider to battery millivolts.
+///
+/// SAADC uses the 0.6 V internal reference at 1/6 gain (3.6 V full scale). The
+/// XIAO divider is approximately 3:1 (1 MΩ over 510 kΩ), so the battery voltage
+/// is `raw / 4095 * 3600 mV * 3`.
+pub fn xiao_nrf52840_battery_mv(raw: i16) -> u32 {
+    const SAADC_MAX: u64 = 4095;
+    const SAADC_FULL_SCALE_MV: u64 = 3600;
+    const DIVIDER_RATIO: u64 = 3;
+
+    let raw = raw.max(0) as u64;
+    ((raw * SAADC_FULL_SCALE_MV * DIVIDER_RATIO + SAADC_MAX / 2) / SAADC_MAX) as u32
+}
+
 /// Battery voltage below which the pack is treated as empty, in millivolts.
 ///
 /// A single-cell LiPo is essentially flat at 3.3 V and its discharge curve falls
@@ -286,5 +301,14 @@ mod tests {
         assert_eq!(battery_mv_from_adc(0), 0);
         // 977 mV at the ADC -> ~4.2 V battery.
         assert_eq!(battery_mv_from_adc(977), 4201);
+    }
+
+    #[test]
+    fn xiao_nrf_saadc_scales_the_builtin_divider() {
+        assert_eq!(xiao_nrf52840_battery_mv(0), 0);
+        assert_eq!(xiao_nrf52840_battery_mv(-1), 0);
+        assert_eq!(xiao_nrf52840_battery_mv(4095), 10_800);
+        // A 4.2 V pack appears as 1.4 V at AIN7: about 1592 counts.
+        assert!((xiao_nrf52840_battery_mv(1592) as i32 - 4200).abs() <= 2);
     }
 }

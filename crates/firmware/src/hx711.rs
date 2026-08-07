@@ -13,13 +13,11 @@ use crimpdeq_core::{
     sensor::LoadCell,
 };
 use defmt::{debug, error, info};
-use embassy_time::{Duration, with_timeout};
+use embassy_nrf::gpio::{Input, Output};
+use embassy_time::{Delay, Duration, with_timeout};
 use embedded_hal::delay::DelayNs;
-use esp_hal::{
-    delay::Delay,
-    gpio::{Input, Output},
-};
-use esp_storage::FlashStorage;
+
+use crate::storage::FlashStorage;
 
 /// The absolute minimum readings. A smaller value should be clamped.
 const HX711_MINIMUM: i32 = -(2i32.saturating_pow(24 - 1));
@@ -92,19 +90,14 @@ pub struct Hx711<'d> {
     /// Delay instance
     delay: Delay,
     /// Calibration state (persisted factor + tare), flash-backed.
-    calibration: Calibration<FlashStorage<'d>>,
+    calibration: Calibration<FlashStorage>,
     /// Gain mode
     gain_mode: GainMode,
 }
 
 impl<'d> Hx711<'d> {
     /// Create a new HX711 driver.
-    pub fn new(
-        data: Input<'d>,
-        mut clock: Output<'d>,
-        delay: Delay,
-        flash: FlashStorage<'d>,
-    ) -> Self {
+    pub fn new(data: Input<'d>, mut clock: Output<'d>, delay: Delay, flash: FlashStorage) -> Self {
         info!("HX711 initialized");
         clock.set_low();
 

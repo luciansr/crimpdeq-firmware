@@ -36,9 +36,25 @@
 //! cargo run -p crimpdeq-hil -- measure --seconds 20 --frequency 3
 //! ```
 
+//! # Diagnostics and flashing without a probe
+//!
+//! The nRF52840 board has no SWD probe attached and no USB Serial/JTAG
+//! peripheral, so [`serial`] talks to the firmware's own USB CDC console
+//! instead. Two binaries drive it:
+//!
+//! ```text
+//! cargo run -p crimpdeq-hil --bin monitor         # stream the console
+//! cargo run -p crimpdeq-hil --bin flash           # build, flash, then stream
+//! ```
+//!
+//! Neither needs the reset button: the running application resets itself into
+//! the factory bootloader on a 1200-baud touch, and a board that panicked or
+//! hung comes back in a console-only safe mode that still accepts it.
+
 pub mod analysis;
 pub mod board;
 pub mod config;
 pub mod device;
 pub mod fixture;
 pub mod proto;
+pub mod serial;
