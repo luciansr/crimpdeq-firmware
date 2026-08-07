@@ -58,6 +58,8 @@ pub const ADC_RATE_HZ: u32 = crate::sensor::ADS_CONFIG.rate.samples_per_second()
 /// no real sensor here reaches.
 #[cfg(all(feature = "test-mode", feature = "mock-rate-1000"))]
 pub const ADC_RATE_HZ: u32 = 1000;
+#[cfg(all(feature = "test-mode", feature = "mock-rate-330"))]
+pub const ADC_RATE_HZ: u32 = 330;
 #[cfg(all(feature = "test-mode", feature = "mock-rate-320"))]
 pub const ADC_RATE_HZ: u32 = 320;
 #[cfg(all(feature = "test-mode", feature = "mock-rate-250"))]
@@ -67,6 +69,7 @@ pub const ADC_RATE_HZ: u32 = 250;
     not(any(
         feature = "mock-rate-250",
         feature = "mock-rate-320",
+        feature = "mock-rate-330",
         feature = "mock-rate-1000"
     ))
 ))]
@@ -80,6 +83,10 @@ pub const ADC_RATE_HZ: u32 = 80;
     all(feature = "mock-rate-250", feature = "mock-rate-320"),
     all(feature = "mock-rate-250", feature = "mock-rate-1000"),
     all(feature = "mock-rate-320", feature = "mock-rate-1000"),
+    all(feature = "mock-rate-80", feature = "mock-rate-330"),
+    all(feature = "mock-rate-250", feature = "mock-rate-330"),
+    all(feature = "mock-rate-320", feature = "mock-rate-330"),
+    all(feature = "mock-rate-330", feature = "mock-rate-1000"),
 ))]
 compile_error!("Select at most one mock-rate-* feature");
 
@@ -89,6 +96,7 @@ compile_error!("Select at most one mock-rate-* feature");
         feature = "mock-rate-80",
         feature = "mock-rate-250",
         feature = "mock-rate-320",
+        feature = "mock-rate-330",
         feature = "mock-rate-1000"
     )
 ))]
@@ -263,7 +271,7 @@ compile_error!(
 // --- 90 Hz ADC (ADS1220 at 90 SPS, the default ADS rate): nothing divides ---
 #[cfg(all(
     feature = "sensor-ads1220",
-    not(feature = "ads-rate-1000"),
+    not(any(feature = "ads-rate-330", feature = "ads-rate-1000")),
     any(
         feature = "report-rate-40",
         feature = "report-rate-80",
@@ -279,6 +287,32 @@ compile_error!(
     "90 Hz ADC: no offered report rate divides 90 exactly (80 Hz would be 1.125). \
      Use report-rate-native to report at 90 Hz, or select ads-rate-1000, which \
      supports report-rate-1000 / 500 / 250 / 125 / 40."
+);
+
+// --- 330 Hz ADC (ADS1220 at 330 SPS, or the mock impersonating it) ---
+//
+// Same shape as 90 Hz: 330 = 2 x 3 x 5 x 11, while every offered report rate is
+// a power of two times 5 or 125, so none of them divides it. The nearest
+// temptation is 320, which gives 1.03 - not a ratio, just a number that looks
+// close enough to try.
+#[cfg(all(
+    any(
+        all(feature = "sensor-ads1220", feature = "ads-rate-330"),
+        feature = "mock-rate-330",
+    ),
+    any(
+        feature = "report-rate-40",
+        feature = "report-rate-80",
+        feature = "report-rate-125",
+        feature = "report-rate-160",
+        feature = "report-rate-250",
+        feature = "report-rate-320",
+        feature = "report-rate-500",
+        feature = "report-rate-1000",
+    ),
+))]
+compile_error!(
+    "330 Hz ADC: no offered report rate divides 330 exactly (320 Hz would be 1.03,      250 Hz would be 1.32). Use report-rate-native to report at 330 Hz, or select      ads-rate-1000, which supports report-rate-1000 / 500 / 250 / 125 / 40."
 );
 
 // --- 250 Hz ADC (mock only): 250 and 125 divide ---
@@ -414,6 +448,7 @@ const fn queue_depth(report_rate_hz: u32) -> usize {
 const _: () = assert!(samples_per_packet(80) == 5, "80 Hz must still pack 5");
 const _: () = assert!(samples_per_packet(90) == 5, "90 Hz must still pack 5");
 const _: () = assert!(samples_per_packet(320) == 20, "320 Hz must still pack 20");
+const _: () = assert!(samples_per_packet(330) == 20, "330 Hz must pack 20");
 const _: () = assert!(samples_per_packet(1000) == 22, "1000 Hz must still pack 22");
 // And no rate may ever exceed what one ATT notification holds.
 const _: () = assert!(SAMPLES_PER_PACKET <= MAX_SAMPLES_PER_PACKET);
@@ -429,6 +464,7 @@ const _: () = assert!(queue_depth(125) == 9);
 const _: () = assert!(queue_depth(160) == 8);
 const _: () = assert!(queue_depth(250) == 9);
 const _: () = assert!(queue_depth(320) == 8);
+const _: () = assert!(queue_depth(330) == 9);
 const _: () = assert!(queue_depth(500) == 12);
 const _: () = assert!(queue_depth(1000) == 23);
 const _: () = assert!(DATA_POINT_QUEUE_DEPTH >= 8 && DATA_POINT_QUEUE_DEPTH <= 32);

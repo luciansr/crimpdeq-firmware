@@ -16,8 +16,9 @@ sensor-ads1220 = ["dep:embedded-hal-bus"] # ADS1220 over SPI (ratiometric).
 # NAU7802 output data rate (defaults to 80 SPS when neither is set).
 nau-rate-80 = []
 nau-rate-320 = []
-# ADS1220 output data rate (defaults to 90 SPS when neither is set).
+# ADS1220 output data rate (defaults to 90 SPS when none is set).
 ads-rate-90 = []
+ads-rate-330 = []
 ads-rate-1000 = []
 
 # Test mode: a synthetic load cell in place of a real ADC. Counts as a *sensor*
@@ -29,6 +30,9 @@ test-mode = ["crimpdeq-core/test-mode"]
 mock-rate-80 = []
 mock-rate-250 = []
 mock-rate-320 = []
+# Impersonates an ADS1220 at 330 SPS. Like the ADC it models, no offered report
+# rate divides it, so it only pairs with report-rate-native.
+mock-rate-330 = []
 mock-rate-1000 = []
 
 # BLE report rate, independent of the ADC rate (see `src/rates.rs`). The default

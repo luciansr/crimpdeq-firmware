@@ -78,11 +78,10 @@ mod nau {
         rate: SampleRate::Sps80,
     };
 
-    pub type Sensor<'d> = Nau7802<
-        embassy_nrf::twim::Twim<'d, embassy_nrf::peripherals::TWISPI0>,
-        embassy_time::Delay,
-        crate::storage::FlashStorage,
-    >;
+    // embassy-nrf 0.11 moved the peripheral instance off the bus type and onto
+    // its constructor, so `Twim` carries only a lifetime now.
+    pub type Sensor<'d> =
+        Nau7802<embassy_nrf::twim::Twim<'d>, embassy_time::Delay, crate::storage::FlashStorage>;
 }
 
 #[cfg(all(feature = "sensor-nau7802", not(feature = "test-mode")))]
@@ -91,13 +90,16 @@ pub use nau::{CONFIG as NAU_CONFIG, Sensor};
 #[cfg(feature = "sensor-ads1220")]
 mod ads {
     // At most one rate; default to 90 SPS when none is given.
-    #[cfg(all(feature = "ads-rate-90", feature = "ads-rate-1000"))]
-    compile_error!("Select at most one ADS1220 rate (ads-rate-90 or ads-rate-1000)");
+    #[cfg(any(
+        all(feature = "ads-rate-90", feature = "ads-rate-330"),
+        all(feature = "ads-rate-90", feature = "ads-rate-1000"),
+        all(feature = "ads-rate-330", feature = "ads-rate-1000"),
+    ))]
+    compile_error!("Select at most one ADS1220 rate (ads-rate-90, ads-rate-330 or ads-rate-1000)");
 
     use crimpdeq_core::sensor::ads1220::{Ads1220, Config, Gain, SampleRate};
     use embassy_nrf::{
         gpio::{Input, Output},
-        peripherals,
         spim::Spim,
     };
     use embedded_hal_bus::spi::ExclusiveDevice;
@@ -107,15 +109,22 @@ mod ads {
         gain: Gain::X128,
         rate: SampleRate::Sps1000,
     };
-    #[cfg(not(feature = "ads-rate-1000"))]
+    #[cfg(feature = "ads-rate-330")]
+    pub const CONFIG: Config = Config {
+        gain: Gain::X128,
+        rate: SampleRate::Sps330,
+    };
+    #[cfg(not(any(feature = "ads-rate-330", feature = "ads-rate-1000")))]
     pub const CONFIG: Config = Config {
         gain: Gain::X128,
         rate: SampleRate::Sps90,
     };
 
     /// SPI bus + software chip-select wrapped as an `embedded-hal` SPI device.
-    pub type SpiDev<'d> =
-        ExclusiveDevice<Spim<'d, peripherals::SPI3>, Output<'d>, embassy_time::Delay>;
+    ///
+    /// `Spim` carries only a lifetime since embassy-nrf 0.11; the peripheral
+    /// instance is a parameter of its constructor instead.
+    pub type SpiDev<'d> = ExclusiveDevice<Spim<'d>, Output<'d>, embassy_time::Delay>;
 
     pub type Sensor<'d> =
         Ads1220<SpiDev<'d>, Input<'d>, embassy_time::Delay, crate::storage::FlashStorage>;

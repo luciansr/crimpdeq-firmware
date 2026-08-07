@@ -62,6 +62,12 @@ const MODE_NORMAL: u8 = 0b00;
 pub enum SampleRate {
     /// 90 SPS: `DR = 0b010`.
     Sps90 = 0b010,
+    /// 330 SPS: `DR = 0b100`.
+    ///
+    /// The middle of the ladder, and the useful one for a hangboard: fast
+    /// enough to resolve the rise of a maximal pull, slow enough that the
+    /// converter's own noise is still well below a strain gauge's.
+    Sps330 = 0b100,
     /// 1000 SPS: `DR = 0b110` — the fastest rate the driver allows.
     Sps1000 = 0b110,
 }
@@ -71,6 +77,7 @@ impl SampleRate {
     pub const fn samples_per_second(self) -> u32 {
         match self {
             SampleRate::Sps90 => 90,
+            SampleRate::Sps330 => 330,
             SampleRate::Sps1000 => 1000,
         }
     }
@@ -294,6 +301,7 @@ mod tests {
         assert_eq!(reg0_byte(Gain::X1), 0x00);
         // Data rate in bits 7:5, normal mode + continuous conversion (CM = 1).
         assert_eq!(reg1_byte(SampleRate::Sps90), 0x44);
+        assert_eq!(reg1_byte(SampleRate::Sps330), 0x84);
         assert_eq!(reg1_byte(SampleRate::Sps1000), 0xC4);
         // External reference REFP0/REFN0 -> ratiometric.
         assert_eq!(REG2_RATIOMETRIC, 0x40);
@@ -306,6 +314,7 @@ mod tests {
     fn register_one_fields_match_the_datasheet_layout() {
         for (rate, dr, sps) in [
             (SampleRate::Sps90, 0b010u8, 90u32),
+            (SampleRate::Sps330, 0b100, 330),
             (SampleRate::Sps1000, 0b110, 1000),
         ] {
             let byte = reg1_byte(rate);

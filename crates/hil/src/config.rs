@@ -61,6 +61,19 @@ pub const CONFIGS: &[BuildConfig] = &[
         samples_per_packet: 5,
         queue_depth: 8,
     },
+    // An ADS1220 at 330 SPS, reported natively. The only shipped rate whose
+    // period is not a whole number of microseconds (1e6/330 = 3030.30...), so it
+    // is the one configuration that exercises the decimator's rational timestamp
+    // arithmetic rather than letting exact division hide a rounding bug. Ratio 1
+    // by necessity: nothing on the report ladder divides 330.
+    BuildConfig {
+        name: "ads-330",
+        features: "board-xiao-nrf52840,test-mode,mock-rate-330",
+        adc_hz: 330,
+        report_hz: 330,
+        samples_per_packet: 20,
+        queue_depth: 9,
+    },
     // Decimation by a small even ratio, the common real case (NAU7802 at 320).
     BuildConfig {
         name: "decimate-2",

@@ -190,12 +190,13 @@ beyond the first: they wait on DRDY, and no supported converter has a FIFO.
 | ------- | ---------------- | ---- | -------------------------------------- | ----------------------------------------- | ---------- |
 | HX711   | `sensor-hx711`   | GPIO | D3/P0.29 clock, D2/P0.28 data           | fixed                                     | ~80 Hz     |
 | NAU7802 | `sensor-nau7802` | I2C  | D4/P0.04 SDA, D5/P0.05 SCL              | `nau-rate-80` (default) / `nau-rate-320`  | 80 / 320   |
-| ADS1220 | `sensor-ads1220` | SPI  | D8 SCK, D9 MISO, D10 MOSI, D2 CS, D3 DRDY | `ads-rate-90` (default) / `ads-rate-1000` | 90 / 1000  |
-| Mock    | `test-mode`      | none | none                                    | `mock-rate-80` (default) / `250` / `320` / `1000` | 80–1000 |
+| ADS1220 | `sensor-ads1220` | SPI  | D8 SCK, D9 MISO, D10 MOSI, D2 CS, D3 DRDY | `ads-rate-90` (default) / `ads-rate-330` / `ads-rate-1000` | 90 / 330 / 1000 |
+| Mock    | `test-mode`      | none | none                                    | `mock-rate-80` (default) / `250` / `320` / `330` / `1000` | 80–1000 |
 
 The ADS1220 is wired ratiometrically (reference = bridge excitation on REFP0/REFN0). It runs in
 **normal mode only** — register 1 pins `MODE = 0b00` explicitly, capping the rate ladder at
-1000 SPS; turbo mode is deliberately not used.
+1000 SPS; turbo mode is deliberately not used. Three of its seven normal-mode rates
+are offered (90, 330, 1000); the rest are a feature and an enum variant away.
 
 ```bash
 # NAU7802 at 320 SPS on the XIAO
@@ -246,6 +247,7 @@ naming the rates that do work.
 | -------- | ------------------------------------- |
 | 80 Hz    | 80, 40 |
 | 90 Hz    | **none** — `native` (90 Hz) only |
+| 330 Hz   | **none** — `native` (330 Hz) only |
 | 250 Hz   | 250, 125 |
 | 320 Hz   | 320, 160, 80, 40 |
 | 1000 Hz  | 1000, 500, 250, 125, 40 |
@@ -272,11 +274,13 @@ build behaves exactly as it did before the resampler existed**. The default buil
 | 160 Hz | 10 | 16   | 62.5 ms | 8  |
 | 250 Hz | 15 | 16.7 | 60 ms   | 9  |
 | 320 Hz | 20 | 16   | 62.5 ms | 8  |
+| 330 Hz | 20 | 16.5 | 60.6 ms | 9  |
 | 500 Hz | 22 | 22.7 | 44 ms   | 12 |
 | 1000 Hz| 22 | 45.5 | 22 ms   | 23 |
 
-Const assertions pin 80→5, 90→5, 320→20 and 1000→22 so the shipped configurations
-cannot drift, and pin every queue depth in the last column for the same reason.
+Const assertions pin 80→5, 90→5, 320→20, 330→20 and 1000→22 so the shipped
+configurations cannot drift, and pin every queue depth in the last column for the
+same reason.
 
 **API compatibility:** the real Tindeq Progressor reports at 80 Hz and third-party
 apps are written against that. Treat anything above as opt-in and verify it — see

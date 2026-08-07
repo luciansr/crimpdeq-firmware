@@ -242,6 +242,11 @@ async fn main(spawner: Spawner) -> ! {
     #[cfg(feature = "usb-diag")]
     usb_diag::arm_boot_watchdog();
 
+    // `mut` is needed only by the configurations whose pin macros borrow it
+    // mutably (test mode with the status LED); a real-sensor build does not, and
+    // would otherwise warn. Which one is right depends on the feature set, so
+    // neither spelling is unconditionally correct.
+    #[allow(unused_mut)]
     let mut peripherals = embassy_nrf::init(nrf_config());
 
     // Classify this reset before anything that can panic or hang, and arm the
