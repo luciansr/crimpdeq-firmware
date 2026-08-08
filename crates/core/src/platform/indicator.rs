@@ -5,7 +5,7 @@ use crate::status::DeviceStatus;
 /// The device's status display.
 ///
 /// The port carries a **status, not a colour**. How a status becomes light — an
-/// addressable LED on a data pin, the XIAO's built-in RGB, both at once, a
+/// addressable LED on a data pin, a board's built-in RGB, both at once, a
 /// magenta test-mode overlay — is entirely the board's business, and putting
 /// [`crate::status::Rgb`] in this signature would drag that decision back up
 /// into the application.

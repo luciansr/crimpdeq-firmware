@@ -21,8 +21,10 @@ use crate::progressor::Response;
 ///   time-compressed. Dropping instead leaves a visible gap in the timestamps,
 ///   which a client can detect; time compression is undetectable.
 ///
-/// Whether that is one queue or two is the board's business. On the nRF52840 it
-/// is two, so the eviction can never reach a pending command response.
+/// Whether that is one queue or two is the board's business. Two is what makes
+/// the asymmetry structural rather than a rule someone has to remember: with a
+/// separate queue each, the eviction that makes room for a measurement packet
+/// cannot reach a pending command response.
 ///
 /// `&self` throughout: three tasks send through the same sink concurrently.
 #[allow(async_fn_in_trait)]

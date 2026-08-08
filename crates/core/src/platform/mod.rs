@@ -23,9 +23,11 @@
 //! [`crate::sensor::LoadCell`] is already used.
 
 mod indicator;
+mod power;
 mod sink;
 
 pub use indicator::{Indicator, NoIndicator};
+pub use power::{BatterySensor, PowerControl};
 pub use sink::PacketSink;
 
 /// A monotonic millisecond clock.
@@ -46,8 +48,8 @@ pub trait Clock: Copy {
 ///
 /// The application reads and updates one [`DeviceState`] from several tasks. How
 /// that sharing is made safe is the board's problem — a critical section on the
-/// nRF52840, something else elsewhere — so it is behind this port rather than
-/// baked in.
+/// controller — a critical section on a single-core microcontroller, something
+/// else elsewhere — so it is behind this port rather than baked in.
 ///
 /// **The closures are deliberately not async.** An `await` inside a critical
 /// section is a deadlock on a cooperative executor, and this signature makes
@@ -62,6 +64,35 @@ pub trait StateCell {
 
     /// Read and modify the state.
     fn with_mut<R>(&self, f: impl FnOnce(&mut crate::progressor::state::DeviceState) -> R) -> R;
+}
+
+// Both ports below take `&self` and are shared by several tasks at once — the
+// firmware hands the same `&'static` sink to three of them. Forwarding through a
+// shared reference means a caller can pass `&thing` wherever the port is wanted
+// without every implementation having to be `Copy` or be duplicated.
+
+impl<T: StateCell + ?Sized> StateCell for &T {
+    fn with<R>(&self, f: impl FnOnce(&crate::progressor::state::DeviceState) -> R) -> R {
+        T::with(self, f)
+    }
+
+    fn with_mut<R>(&self, f: impl FnOnce(&mut crate::progressor::state::DeviceState) -> R) -> R {
+        T::with_mut(self, f)
+    }
+}
+
+impl<T: PacketSink + ?Sized> PacketSink for &T {
+    async fn send_response(&self, response: crate::progressor::Response<'_>) {
+        T::send_response(self, response).await
+    }
+
+    fn try_send_measurement(&self, samples: &[(f32, u32)]) -> bool {
+        T::try_send_measurement(self, samples)
+    }
+
+    fn clear(&self) {
+        T::clear(self)
+    }
 }
 
 #[cfg(test)]

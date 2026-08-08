@@ -11,6 +11,7 @@
 //! executor-free by construction, which is what keeps this crate host-testable.
 #![cfg_attr(not(test), no_std)]
 
+pub mod app;
 pub mod battery;
 pub mod calibration;
 pub mod platform;

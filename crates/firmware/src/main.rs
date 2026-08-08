@@ -4,11 +4,14 @@
 use core::cell::RefCell;
 
 use crimpdeq_core::{
-    platform::{Clock, Indicator, PacketSink, StateCell},
+    app,
+    // `Clock`, `PacketSink` and `StateCell` are in scope for their methods: what
+    // is left in this file still reads the clock, queues responses and touches
+    // the device state through the ports rather than around them.
+    platform::{Clock, PacketSink, StateCell},
     progressor::Response,
     resample::Decimator,
     sensor::LoadCell,
-    status::{DeviceStatus, StatusSnapshot},
 };
 use critical_section::Mutex;
 use defmt::{debug, error, info, warn};
@@ -24,7 +27,7 @@ use embassy_nrf::{
     peripherals,
     saadc::{self, ChannelConfig, Config as SaadcConfig, Saadc},
 };
-use embassy_time::{Duration, Timer};
+use embassy_time::{Delay, Duration, Timer};
 use nrf_mpsl::MultiprotocolServiceLayer;
 use nrf_sdc::SoftdeviceController;
 use trouble_host::prelude::*;
@@ -69,12 +72,10 @@ unsafe fn DefaultHandler(irqn: i16) -> ! {
     usb_diag::retain_fault_and_reset(format_args!("unhandled interrupt {irqn}"))
 }
 
-// Both sleeps this binary can request — the low-battery shutdown and the idle
-// timeout — are compiled out of a test-mode build, which is on a bench and must
-// not strand itself. A client's explicit Shutdown still sleeps; it goes through
-// `progressor.rs`.
-#[cfg(not(feature = "test-mode"))]
-use crate::progressor::SleepReason;
+// The two sleeps this binary can request — the low-battery shutdown and the
+// idle timeout — used to be `#[cfg]`-ed out of a test-mode build here. They are
+// `BATTERY_POLICY` and `SLEEP_POLICY` below now: the same decision, made from
+// the same feature flag, but as a value the application can be tested with.
 use crate::{
     ble::{BleP, Resources, Server, advertising_data, init_controller, scan_response_data},
     progressor::{
@@ -143,7 +144,34 @@ static DEVICE_STATE: Mutex<RefCell<DeviceState>> = Mutex::new(RefCell::new(Devic
 const STATE: platform::SharedState = platform::SharedState;
 
 /// The board clock, as a [`Clock`] port.
+///
+/// [`Clock`]: crimpdeq_core::platform::Clock
 const CLOCK: platform::BoardClock = platform::BoardClock;
+
+// The two bench concessions, decided here and passed to the application as
+// values. They used to be `#[cfg]` blocks inside the loops themselves, which is
+// the one place a test can never reach; a test-mode build still resolves them
+// exactly as it did, but both settings are now covered by host tests.
+//
+// A board running a mocked load cell is on a bench, and a bench board usually
+// has no pack: the divider floats, apps read that as a flat battery, and a
+// device that powers itself off over it costs a physical reset. A client's
+// explicit Shutdown is untouched in every build — that is a protocol behaviour,
+// not a bench concession, and it still sleeps.
+
+/// How this build treats the battery.
+const BATTERY_POLICY: app::battery::Policy = if cfg!(feature = "test-mode") {
+    app::battery::Policy::BENCH
+} else {
+    app::battery::Policy::PRODUCTION
+};
+
+/// Whether this build lets an idle device put itself to sleep.
+const SLEEP_POLICY: app::sleep::Policy = if cfg!(feature = "test-mode") {
+    app::sleep::Policy::BENCH
+} else {
+    app::sleep::Policy::PRODUCTION
+};
 
 /// Factory-programmed 64-bit nRF device ID, shortened to the six bytes used by
 /// the Progressor protocol and by our static-random BLE address.
@@ -634,6 +662,7 @@ async fn main(spawner: Spawner) -> ! {
     battery_config.resolution = saadc::Resolution::_12bit;
     battery_config.oversample = saadc::Oversample::Over8x;
     let battery_adc = Saadc::new(peripherals.SAADC, Irqs, battery_config, [battery_channel]);
+    let battery = platform::BoardBattery::new(battery_adc, battery_enable);
     usb_diag::set_stage(usb_diag::Stage::SensorsReady);
     diag!("boot: sensor and battery ADC initialized");
 
@@ -669,7 +698,7 @@ async fn main(spawner: Spawner) -> ! {
 
     // Spawn tasks
     spawner.spawn(measurement_task(channels, load_cell).unwrap());
-    spawner.spawn(battery_voltage_task(battery_adc, battery_enable, channels).unwrap());
+    spawner.spawn(battery_voltage_task(battery, channels).unwrap());
     spawner.spawn(deep_sleep_task().unwrap());
     // Checkpointed because a spawned task that loops without a yielding `await`
     // starves the cooperative executor with no panic and no disconnect — the
@@ -799,17 +828,10 @@ async fn main(spawner: Spawner) -> ! {
         });
     }
 }
-
 /// Drive the status display from the shared device state.
-///
-/// Reads state rather than being pushed to, so no other task has to know an
-/// indicator exists. Written against the [`Indicator`] port and the
-/// [`StateCell`] port, so the only thing this loop knows about the board is that
-/// it has one of each — a build with no LED runs the same code against
-/// `NoIndicator`.
 #[embassy_executor::task]
 async fn indicator_task(indicator: BoardIndicator) -> ! {
-    indicator_loop(indicator, STATE).await
+    app::Indicator::new(indicator, STATE, Delay).run().await
 }
 
 /// Whatever this board shows status on.
@@ -826,196 +848,27 @@ type BoardIndicator = status_led::StatusLed<'static>;
 #[cfg(not(feature = "status-led"))]
 type BoardIndicator = crimpdeq_core::platform::NoIndicator;
 
-/// The indicator policy, one step per refresh.
-///
-/// Generic over both ports and free of every `#[cfg]` the LED used to need.
-/// This is the shape [`crimpdeq_core::app`] will take in the next step; it is
-/// written that way now so moving it is a relocation rather than a rewrite.
-async fn indicator_loop<I: Indicator, S: StateCell>(mut indicator: I, state: S) -> ! {
-    let period = Duration::from_hz(indicator.refresh_hz() as u64);
-    let mut was_blanked = false;
-
-    loop {
-        let snapshot = state.with(|state| StatusSnapshot {
-            sleeping: state.sleep_state != SleepState::Awake,
-            measuring: state.measurement_status == MeasurementTaskStatus::Enabled,
-            connected: state.is_ble_connected(),
-            battery_mv: state.battery_voltage,
-            load_kg: state.latest_load_kg,
-        });
-
-        match DeviceStatus::from_snapshot(snapshot) {
-            Some(status) => {
-                was_blanked = false;
-                indicator.show(status).await;
-            }
-            // Blank before deep sleep and leave it blanked. Power discipline:
-            // the LED's own controller still draws its quiescent current while
-            // VCC is connected, but nothing is emitted.
-            None => {
-                if !was_blanked {
-                    indicator.off().await;
-                    was_blanked = true;
-                }
-            }
-        }
-
-        Timer::after(period).await;
-    }
-}
-
+/// Watch for an idle device and take it into deep sleep.
 #[embassy_executor::task]
-async fn deep_sleep_task() {
-    const IDLE_TIMEOUT_MS: u32 = 4 * 60 * 1000; // 4 minutes
-
-    loop {
-        let now = CLOCK.now_ms();
-        let (sleep_state, measurement_status, inactivity_ms, ble_connected) = STATE.with(|state| {
-            (
-                state.sleep_state,
-                state.measurement_status,
-                state.get_inactivity_elapsed_ms(now),
-                state.is_ble_connected(),
-            )
-        });
-
-        match sleep_state {
-            SleepState::Awake => {
-                if measurement_status == MeasurementTaskStatus::Disabled {
-                    debug!(
-                        "Device idle for {:?} ms (connected: {}, timeout: {:?} ms)",
-                        inactivity_ms, ble_connected, IDLE_TIMEOUT_MS
-                    );
-
-                    if inactivity_ms >= IDLE_TIMEOUT_MS {
-                        // Test mode does not strand itself. System OFF arms no
-                        // GPIO wake source here, so an idle bench board vanishes
-                        // from the air until reset, SWD, or a power cycle.
-                        // Same reasoning as the battery concession: on a board
-                        // that exists to be tested, a sleep nobody asked for
-                        // costs a physical unplug. A client's explicit Shutdown
-                        // is untouched and still sleeps.
-                        #[cfg(feature = "test-mode")]
-                        {
-                            warn!(
-                                "TEST MODE: idle for {:?} ms; staying awake instead of deep sleeping",
-                                inactivity_ms
-                            );
-                            let now = CLOCK.now_ms();
-                            STATE.with_mut(|state| {
-                                state.record_activity(now);
-                            });
-                        }
-                        #[cfg(not(feature = "test-mode"))]
-                        STATE.with_mut(|state| {
-                            state.request_sleep(SleepReason::IdleTimeout);
-                        });
-                    }
-                }
-            }
-            SleepState::Requested(reason) => {
-                debug!(
-                    "Waiting for peripherals to power down before sleep: {:?}",
-                    defmt::Debug2Format(&reason)
-                );
-            }
-            SleepState::Ready(reason) => {
-                info!(
-                    "Entering nRF System OFF: {:?}",
-                    defmt::Debug2Format(&reason)
-                );
-                storage::flush_pending().await;
-                Timer::after(Duration::from_millis(20)).await;
-                // `POWER` is the application's again, so System OFF is a plain
-                // register write. Under S140 this had to be a supervisor call.
-                embassy_nrf::pac::POWER
-                    .systemoff()
-                    .write(|register| register.set_systemoff(true));
-                // With a debugger attached Nordic may emulate system-off and
-                // return. Never resume normal firmware from the half-shut-down
-                // state.
-                loop {
-                    cortex_m::asm::wfe();
-                }
-            }
-        }
-
-        Timer::after(Duration::from_secs(1)).await;
-    }
+async fn deep_sleep_task() -> ! {
+    app::Sleep::new(CLOCK, STATE, platform::BoardPower, Delay, SLEEP_POLICY)
+        .run()
+        .await
 }
 
+/// Sample the battery, publish it, and warn before it runs out.
+///
+/// The reading itself is [`platform::BoardBattery`] — the divider ratio, the
+/// reference, the oversampling — because that is the part a different controller
+/// does differently. What happens to the number is the same everywhere.
 #[embassy_executor::task]
 async fn battery_voltage_task(
-    mut adc: Saadc<'static, 1>,
-    _enable: embassy_nrf::gpio::Output<'static>,
+    battery: platform::BoardBattery,
     channels: &'static DataPointChannels,
-) {
-    let mut low_battery = crimpdeq_core::battery::LowBatteryMonitor::new();
-
-    loop {
-        // Read the battery voltage 20 times and average the results
-        let mut adc_total: i32 = 0;
-        let mut sample = [0i16; 1];
-        for _ in 0..20 {
-            adc.sample(&mut sample).await;
-            adc_total += sample[0] as i32;
-            Timer::after(Duration::from_millis(10)).await;
-        }
-        let adc_raw = (adc_total / 20) as i16;
-        debug!("SAADC battery raw: {:?}", adc_raw);
-
-        let battery_voltage_mv = crimpdeq_core::battery::xiao_nrf52840_battery_mv(adc_raw);
-
-        // A test-mode board is a bench board, and a bench board usually has no
-        // pack: the divider input floats and reports a couple of hundred
-        // millivolts of nothing. Apps read that as a flat battery and some refuse
-        // to start a measurement, so the device looks broken for a reason that has
-        // nothing to do with what is being tested. Substitute a nominal healthy
-        // pack, loudly. A real pack on a test-mode board still reports itself.
-        #[cfg(feature = "test-mode")]
-        let battery_voltage_mv = {
-            let reported = crimpdeq_core::battery::reported_battery_mv(battery_voltage_mv);
-            if reported != battery_voltage_mv {
-                warn!(
-                    "TEST MODE: no battery detected ({} mV); reporting {} mV",
-                    battery_voltage_mv, reported
-                );
-            }
-            reported
-        };
-
-        info!("Battery voltage: {:?}", battery_voltage_mv);
-
-        // Update device state
-        STATE.with_mut(|state| {
-            state.battery_voltage = battery_voltage_mv;
-        });
-
-        // The API says an empty battery produces response 0x04 and then the
-        // device powers off. Warning first is the point: an app that only ever
-        // sees the device vanish cannot tell a flat pack from a fault. The
-        // notification goes out on the lossless control queue, and the shutdown
-        // is requested afterwards so it has a chance to leave.
-        if low_battery.update(battery_voltage_mv) {
-            error!("Battery empty at {} mV; warning", battery_voltage_mv);
-            channels.send_response(Response::LowPowerWarning).await;
-
-            // A test-mode build has a simulated load cell, which means it is on a
-            // bench, which means the divider input is very likely floating rather
-            // than reading a pack. Powering down on that reading costs a physical
-            // reset or power cycle, so the warning is emitted and the shutdown is not.
-            #[cfg(not(feature = "test-mode"))]
-            {
-                // Let the notification task drain before the device sleeps.
-                Timer::after(Duration::from_millis(500)).await;
-                STATE.with_mut(|state| {
-                    state.request_sleep(SleepReason::ShutdownCommand);
-                });
-            }
-        }
-
-        Timer::after(Duration::from_secs(45)).await;
-    }
+) -> ! {
+    app::Battery::new(battery, STATE, channels, Delay, BATTERY_POLICY)
+        .run()
+        .await
 }
 
 #[embassy_executor::task]
