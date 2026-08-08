@@ -36,6 +36,10 @@ pub mod rates;
 pub mod status_led;
 pub mod storage;
 pub mod usb_diag;
+// Shared by the status LED and the bench diagnostic that exists to tell you
+// whether the status LED is wired, so it is gated on either.
+#[cfg(any(feature = "status-led", feature = "led-self-test"))]
+pub mod ws2812;
 
 mod init;
 

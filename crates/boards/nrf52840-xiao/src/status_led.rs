@@ -11,11 +11,8 @@ use embassy_nrf::{
     gpio::Pin,
     peripherals,
     pwm::{
-        Config,
         DutyCycle,
-        Prescaler,
         SequenceConfig,
-        SequenceLoad,
         SequencePwm,
         SimpleConfig,
         SimplePwm,
@@ -25,23 +22,10 @@ use embassy_nrf::{
 };
 use embassy_time::Timer;
 
+use crate::ws2812::{self, FRAME_LEN, RESET_WORD};
+
 /// How often the LED animation is refreshed.
 pub const REFRESH_HZ: u32 = 30;
-
-/// WS2812 bit period at 800 kHz, in 16 MHz PWM ticks.
-const BIT_TICKS: u16 = 20;
-/// Logic-zero high time: 6 / 16 MHz = 375 ns.
-const ZERO_HIGH_TICKS: u16 = 6;
-/// Logic-one high time: 13 / 16 MHz = 812.5 ns.
-const ONE_HIGH_TICKS: u16 = 13;
-/// Low periods after the data, providing an 80 us latch/reset interval.
-const RESET_PERIODS: usize = 64;
-const DATA_BITS: usize = 24;
-const FRAME_LEN: usize = DATA_BITS + RESET_PERIODS;
-
-/// A zero-width high pulse holds the line low for a complete PWM period and
-/// leaves it low when PWM stops.
-const RESET_WORD: u16 = 0;
 
 /// Driver for both RGB indicators.
 pub struct StatusLed<'d> {
@@ -63,10 +47,7 @@ impl<'d> StatusLed<'d> {
         onboard_blue: Peri<'d, impl Pin>,
         test_mode: bool,
     ) -> Self {
-        let mut config = Config::default();
-        config.max_duty = BIT_TICKS;
-        config.prescaler = Prescaler::Div1;
-        config.sequence_load = SequenceLoad::Common;
+        let config = ws2812::pwm_config();
 
         // The onboard channels are ordinary PWM, not a one-wire waveform: an
         // 8-bit top value makes a colour component its own duty value.
@@ -127,9 +108,9 @@ impl<'d> StatusLed<'d> {
             return;
         }
 
-        // 88 periods take 110 us. Keep the RAM buffer borrowed until EasyDMA
-        // has consumed it, then stop PWM with the output already latched low.
-        Timer::after_micros(150).await;
+        // Keep the RAM buffer borrowed until EasyDMA has consumed it, then stop
+        // PWM with the output already latched low.
+        Timer::after_micros(ws2812::LATCH_US).await;
         sequencer.stop();
     }
 
@@ -153,15 +134,6 @@ impl<'d> StatusLed<'d> {
 
     /// Encode one LED in its GRB, most-significant-bit-first wire order.
     fn encode(&mut self, colour: Rgb) {
-        let bits = ((colour.g as u32) << 16) | ((colour.r as u32) << 8) | colour.b as u32;
-        for index in 0..DATA_BITS {
-            let mask = 1 << (DATA_BITS - 1 - index);
-            self.frame[index] = if bits & mask == 0 {
-                ZERO_HIGH_TICKS
-            } else {
-                ONE_HIGH_TICKS
-            };
-        }
-        self.frame[DATA_BITS..].fill(RESET_WORD);
+        ws2812::encode(&mut self.frame, colour);
     }
 }

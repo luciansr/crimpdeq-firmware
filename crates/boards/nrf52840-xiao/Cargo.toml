@@ -67,17 +67,42 @@ usb-diag = []
 # because every one of them drives peripherals directly — which is the whole
 # point of a bring-up tool, and exactly what the application must not do.
 #
-# Standalone direct-GPIO onboard RGB cycle used for bench diagnosis.
-led-self-test = ["dep:cortex-m-rt", "dep:defmt-rtt"]
+#
+# Each also selects the executor's architecture. The library half of this crate
+# never does — the firmware binary above it owns that choice, and a library that
+# picked one would force it on every consumer. A bench binary *is* the top of
+# its own image, so it has to make the choice itself, and until it did, none of
+# these three compiled: `embassy_executor::main` failed with "No architecture
+# selected for embassy-executor" and the diagnostics were unbuildable.
+#
+# Standalone direct-GPIO onboard RGB cycle plus a WS2812 frame on D6, used for
+# bench diagnosis of both indicators.
+led-self-test = [
+    "dep:cortex-m-rt",
+    "dep:defmt-rtt",
+    "embassy-executor/executor-thread",
+    "embassy-executor/platform-cortex-m",
+]
 # Minimal TrouBLE advertising probe. The stack itself is no longer optional — it
 # is how the firmware does BLE — so this feature only selects the binary.
-trouble-probe = ["dep:cortex-m-rt", "dep:defmt-rtt"]
+trouble-probe = [
+    "dep:cortex-m-rt",
+    "dep:defmt-rtt",
+    "embassy-executor/executor-thread",
+    "embassy-executor/platform-cortex-m",
+]
 # Minimal S140 advertising probe, kept as the control experiment that settled
 # the stack choice. It is the only thing left that pulls in `nrf-softdevice`,
 # and it must be built alone (`--bin sd-probe`): `nrf-softdevice` and
 # `nrf-mpsl` both provide the `critical-section` implementation, and only one
 # may be linked per image.
-sd-probe = ["dep:nrf-softdevice", "dep:cortex-m-rt", "dep:defmt-rtt"]
+sd-probe = [
+    "dep:nrf-softdevice",
+    "dep:cortex-m-rt",
+    "dep:defmt-rtt",
+    "embassy-executor/executor-thread",
+    "embassy-executor/platform-cortex-m",
+]
 
 # External D6 WS2812-family LED plus the XIAO built-in RGB LED. Gates exactly
 # what it names — the PWM drivers and the pins. `crimpdeq_core::status` is
