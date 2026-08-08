@@ -10,7 +10,7 @@
 //! - **The build-time choices**: which controller (`type Board`), and which
 //!   bench concessions each policy carries.
 //!
-//! Everything hardware-specific is [`crimpdeq_board_nrf52840`]. Everything
+//! Everything hardware-specific is [`crimpdeq_board_nrf52840_xiao`]. Everything
 //! hardware-independent is [`crimpdeq_core`]. Neither can reach the other except
 //! through the ports in [`crimpdeq_core::platform`], and that is enforced by the
 //! dependency graph rather than by convention — `crimpdeq-core` does not, and
@@ -21,7 +21,7 @@
 #![no_std]
 #![no_main]
 
-use crimpdeq_board_nrf52840 as board;
+use crimpdeq_board_nrf52840_xiao as board;
 use crimpdeq_core::{app, platform::StateCell};
 use defmt_rtt as _;
 use embassy_executor::Spawner;

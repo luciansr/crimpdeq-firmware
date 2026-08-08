@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members  = ["crates/firmware", "crates/board-nrf52840", "crates/core", "crates/hil"]
+members  = ["crates/firmware", "crates/boards/nrf52840-xiao", "crates/core", "crates/hil", "crates/layering"]
 # Bare `cargo` commands (test, build, clippy) operate on the host-testable `core`
 # crate, so `cargo test` from the repo root "just works" — no target flags. The
 # firmware targets the nRF52840 and is built from `crates/firmware/`, whose own
@@ -8,7 +8,7 @@ members  = ["crates/firmware", "crates/board-nrf52840", "crates/core", "crates/h
 # `crates/hil` is a host-side harness that needs a board attached, so it is a
 # member (for `cargo test -p crimpdeq-hil`) but not a default member: bare
 # `cargo test` must stay fast and hardware-free.
-default-members = ["crates/core"]
+default-members = ["crates/core", "crates/layering"]
 
 # Nordic's controller crates are declared as ordinary crates.io versions in
 # `crates/firmware/Cargo.toml` and redirected here, which is exactly how

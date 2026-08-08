@@ -345,18 +345,16 @@ dependencies = [
 name = "crimpdeq"
 version = "0.3.1"
 dependencies = [
- "cortex-m",
  "cortex-m-rt",
- "crimpdeq-board-nrf52840",
+ "crimpdeq-board-nrf52840-xiao",
  "crimpdeq-core",
- "defmt 1.1.1",
  "defmt-rtt",
  "embassy-executor",
  "embassy-time",
 ]
 
 [[package]]
-name = "crimpdeq-board-nrf52840"
+name = "crimpdeq-board-nrf52840-xiao"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
@@ -407,6 +405,10 @@ dependencies = [
  "tokio",
  "uuid",
 ]
+
+[[package]]
+name = "crimpdeq-layering"
+version = "0.1.0"
 
 [[package]]
 name = "critical-section"

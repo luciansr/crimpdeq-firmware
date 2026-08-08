@@ -54,8 +54,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Enable caching
+        uses: Swatinem/rust-cache@v2
       - name: Check the boundary
-        run: bash tools/check-layering.sh
+        run: cargo test -p crimpdeq-layering
 
   # The hardware-in-the-loop harness. Its hardware tests are `#[ignore]`d and
   # there is no board here, so CI runs the host-testable half: the independent

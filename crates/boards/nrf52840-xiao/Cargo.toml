@@ -2,7 +2,7 @@
 authors     = ["Sergio Gasquez <sergio.gasquez@gmail.com>"]
 edition     = "2024"
 license     = "MIT OR Apache-2.0"
-name        = "crimpdeq-board-nrf52840"
+name        = "crimpdeq-board-nrf52840-xiao"
 version     = "0.1.0"
 description = "Seeed Studio XIAO nRF52840 controller for Crimpdeq: every port, and nothing above them"
 
@@ -86,7 +86,7 @@ sd-probe = ["dep:nrf-softdevice", "dep:cortex-m-rt", "dep:defmt-rtt"]
 status-led = []
 
 [dependencies]
-crimpdeq-core = { path = "../core", default-features = false }
+crimpdeq-core = { path = "../../core", default-features = false }
 
 arrayvec         = { version = "0.7.6", default-features = false }
 critical-section = "1.2.0"

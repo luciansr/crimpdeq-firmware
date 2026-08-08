@@ -36,4 +36,4 @@ Battery measurement uses the XIAO's built-in divider. The firmware holds P0.14 l
 - [ADS1220](ads1220.md)
 - [Built-in RGB status LED](status-led.md)
 
-The definitive pin assignments live in [`crates/board-nrf52840/src/pins.rs`](../../crates/board-nrf52840/src/pins.rs).
+The definitive pin assignments live in [`crates/boards/nrf52840-xiao/src/pins.rs`](../../crates/boards/nrf52840-xiao/src/pins.rs).

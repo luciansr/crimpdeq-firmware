@@ -8,46 +8,46 @@ version = "0.3.1"
 [features]
 default = ["board-xiao-nrf52840", "sensor-hx711", "status-led", "usb-diag"]
 # Board selection (mutually exclusive; see `src/board.rs`).
-board-xiao-nrf52840 = ["crimpdeq-board-nrf52840/board-xiao-nrf52840"] # Seeed Studio XIAO nRF52840 / nRF52840 Sense.
+board-xiao-nrf52840 = ["crimpdeq-board-nrf52840-xiao/board-xiao-nrf52840"] # Seeed Studio XIAO nRF52840 / nRF52840 Sense.
 # Sensor selection (mutually exclusive; see `src/sensor.rs`).
-sensor-hx711 = ["crimpdeq-board-nrf52840/sensor-hx711"]   # Bit-banged HX711 (upstream default).
-sensor-nau7802 = ["crimpdeq-board-nrf52840/sensor-nau7802"] # NAU7802 over I2C.
-sensor-ads1220 = ["crimpdeq-board-nrf52840/sensor-ads1220"] # ADS1220 over SPI (ratiometric).
+sensor-hx711 = ["crimpdeq-board-nrf52840-xiao/sensor-hx711"]   # Bit-banged HX711 (upstream default).
+sensor-nau7802 = ["crimpdeq-board-nrf52840-xiao/sensor-nau7802"] # NAU7802 over I2C.
+sensor-ads1220 = ["crimpdeq-board-nrf52840-xiao/sensor-ads1220"] # ADS1220 over SPI (ratiometric).
 # NAU7802 output data rate (defaults to 80 SPS when neither is set).
-nau-rate-80 = ["crimpdeq-board-nrf52840/nau-rate-80"]
-nau-rate-320 = ["crimpdeq-board-nrf52840/nau-rate-320"]
+nau-rate-80 = ["crimpdeq-board-nrf52840-xiao/nau-rate-80"]
+nau-rate-320 = ["crimpdeq-board-nrf52840-xiao/nau-rate-320"]
 # ADS1220 output data rate (defaults to 90 SPS when none is set).
-ads-rate-90 = ["crimpdeq-board-nrf52840/ads-rate-90"]
-ads-rate-330 = ["crimpdeq-board-nrf52840/ads-rate-330"]
-ads-rate-1000 = ["crimpdeq-board-nrf52840/ads-rate-1000"]
+ads-rate-90 = ["crimpdeq-board-nrf52840-xiao/ads-rate-90"]
+ads-rate-330 = ["crimpdeq-board-nrf52840-xiao/ads-rate-330"]
+ads-rate-1000 = ["crimpdeq-board-nrf52840-xiao/ads-rate-1000"]
 
 # Test mode: a synthetic load cell in place of a real ADC. Counts as a *sensor*
 # selection, so it is mutually exclusive with every `sensor-*` feature — you
 # cannot bolt it onto a production build by adding a flag, you have to drop the
 # real sensor first. Off by default; see `src/sensor.rs` and `CLAUDE.md`.
-test-mode = ["crimpdeq-core/test-mode", "crimpdeq-board-nrf52840/test-mode"]
+test-mode = ["crimpdeq-core/test-mode", "crimpdeq-board-nrf52840-xiao/test-mode"]
 # Simulated ADC acquisition rate (defaults to 80 SPS when none is set).
-mock-rate-80 = ["crimpdeq-board-nrf52840/mock-rate-80"]
-mock-rate-250 = ["crimpdeq-board-nrf52840/mock-rate-250"]
-mock-rate-320 = ["crimpdeq-board-nrf52840/mock-rate-320"]
+mock-rate-80 = ["crimpdeq-board-nrf52840-xiao/mock-rate-80"]
+mock-rate-250 = ["crimpdeq-board-nrf52840-xiao/mock-rate-250"]
+mock-rate-320 = ["crimpdeq-board-nrf52840-xiao/mock-rate-320"]
 # Impersonates an ADS1220 at 330 SPS. Like the ADC it models, no offered report
 # rate divides it, so it only pairs with report-rate-native.
-mock-rate-330 = ["crimpdeq-board-nrf52840/mock-rate-330"]
-mock-rate-1000 = ["crimpdeq-board-nrf52840/mock-rate-1000"]
+mock-rate-330 = ["crimpdeq-board-nrf52840-xiao/mock-rate-330"]
+mock-rate-1000 = ["crimpdeq-board-nrf52840-xiao/mock-rate-1000"]
 
 # BLE report rate, independent of the ADC rate (see `src/rates.rs`). The default
 # is `report-rate-native`: report at the ADC rate, ratio 1, which is exactly what
 # every build did before the resampler existed. The report rate must divide the
 # ADC rate exactly; invalid pairs are a compile error.
-report-rate-native = ["crimpdeq-board-nrf52840/report-rate-native"]
-report-rate-40 = ["crimpdeq-board-nrf52840/report-rate-40"]
-report-rate-80 = ["crimpdeq-board-nrf52840/report-rate-80"]
-report-rate-125 = ["crimpdeq-board-nrf52840/report-rate-125"]
-report-rate-160 = ["crimpdeq-board-nrf52840/report-rate-160"]
-report-rate-250 = ["crimpdeq-board-nrf52840/report-rate-250"]
-report-rate-320 = ["crimpdeq-board-nrf52840/report-rate-320"]
-report-rate-500 = ["crimpdeq-board-nrf52840/report-rate-500"]
-report-rate-1000 = ["crimpdeq-board-nrf52840/report-rate-1000"]
+report-rate-native = ["crimpdeq-board-nrf52840-xiao/report-rate-native"]
+report-rate-40 = ["crimpdeq-board-nrf52840-xiao/report-rate-40"]
+report-rate-80 = ["crimpdeq-board-nrf52840-xiao/report-rate-80"]
+report-rate-125 = ["crimpdeq-board-nrf52840-xiao/report-rate-125"]
+report-rate-160 = ["crimpdeq-board-nrf52840-xiao/report-rate-160"]
+report-rate-250 = ["crimpdeq-board-nrf52840-xiao/report-rate-250"]
+report-rate-320 = ["crimpdeq-board-nrf52840-xiao/report-rate-320"]
+report-rate-500 = ["crimpdeq-board-nrf52840-xiao/report-rate-500"]
+report-rate-1000 = ["crimpdeq-board-nrf52840-xiao/report-rate-1000"]
 
 # USB CDC diagnostics console: live log lines, retained panics, safe mode, and
 # 1200-baud/`dfu` entry into the factory bootloader so flashing needs no button
@@ -55,14 +55,14 @@ report-rate-1000 = ["crimpdeq-board-nrf52840/report-rate-1000"]
 # Serial/JTAG peripheral and no probe is attached, so this is the only way to
 # see what the firmware is doing. It holds HFXO on for USBD, so take it out of
 # `default` before shipping on battery.
-usb-diag = ["crimpdeq-board-nrf52840/usb-diag"]
+usb-diag = ["crimpdeq-board-nrf52840-xiao/usb-diag"]
 # External D6 WS2812-family LED plus the XIAO's built-in RGB LED.
 #
 # Forwards nothing any more: `crimpdeq_core::status` is unconditional, so a
 # build without this feature still has `DeviceStatus` and uses
 # `platform::NoIndicator` instead of a `#[cfg]` at every call site. What this
 # feature now gates is exactly what it names — the PWM drivers and the pins.
-status-led = ["crimpdeq-board-nrf52840/status-led"]
+status-led = ["crimpdeq-board-nrf52840-xiao/status-led"]
 
 
 [dependencies]
@@ -71,9 +71,8 @@ status-led = ["crimpdeq-board-nrf52840/status-led"]
 crimpdeq-core = { path = "../core", default-features = false }
 # The controller. Swapping boards is changing this line and the forwarding
 # above; nothing else in this crate mentions a peripheral.
-crimpdeq-board-nrf52840 = { path = "../board-nrf52840", default-features = false }
+crimpdeq-board-nrf52840-xiao = { path = "../boards/nrf52840-xiao", default-features = false }
 
-cortex-m = "0.7.7"
 # `set-vtor` is required, not cosmetic. The factory bootloader jumps to the
 # application without pointing VTOR at its vector table, so without this the CPU
 # keeps using whatever table the bootloader left behind: `main` runs, but no
@@ -82,7 +81,6 @@ cortex-m = "0.7.7"
 # `await` — silently never completes, while plain GPIO and busy-wait code works
 # perfectly. That asymmetry is what identified it.
 cortex-m-rt = { version = "0.7.5", features = ["set-vtor"] }
-defmt       = "1.1.0"
 # The defmt transport. Linked here because exactly one crate in an image may
 # provide the global logger.
 defmt-rtt        = "1.1.0"

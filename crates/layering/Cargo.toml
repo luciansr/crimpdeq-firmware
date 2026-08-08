@@ -1,0 +1,20 @@
+[package]
+name        = "crimpdeq-layering"
+version     = "0.1.0"
+edition     = "2024"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "Architecture tests for the controller/application boundary"
+
+# No library and no dependencies: this crate exists only to hold `tests/`. It is
+# a workspace *default* member, so a bare `cargo test` from the repo root runs
+# the boundary checks alongside the core unit tests.
+#
+# It belongs to the workspace rather than to any layer. Putting these assertions
+# in `crimpdeq-core` would have the application asserting things about the crates
+# above it, which is the direction this whole refactor exists to prevent.
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
