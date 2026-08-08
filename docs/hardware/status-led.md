@@ -13,4 +13,4 @@ The external LED uses GRB wire order. The built-in LED channels are active-low, 
 cargo build --release --no-default-features --features board-xiao-nrf52840,sensor-hx711,status-led
 ```
 
-The status colour and animation policy lives in `crates/core/src/status.rs`; the Nordic-specific dual-output driver is `crates/firmware/src/status_led.rs`.
+The status colour and animation policy lives in `crates/core/src/status.rs`; the Nordic-specific dual-output driver is `crates/board-nrf52840/src/status_led.rs`.

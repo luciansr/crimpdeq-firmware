@@ -3,7 +3,7 @@
 Checked against the [published API](https://tindeq.com/progressor_api/) and
 Tindeq's reference Python client. Sources:
 [`crates/core/src/progressor.rs`](../../crates/core/src/progressor.rs) and
-[`crates/firmware/src/ble.rs`](../../crates/firmware/src/ble.rs).
+[`crates/board-nrf52840/src/ble.rs`](../../crates/board-nrf52840/src/ble.rs).
 
 ## Conforms
 

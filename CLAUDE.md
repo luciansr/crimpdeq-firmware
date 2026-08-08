@@ -16,29 +16,61 @@ using the [Tindeq Progressor API].
 
 ## Workspace layout
 
-This is a three-crate Cargo workspace. The **repo root defaults to the host target**,
-so `cargo test` from the root "just works" with no flags:
+This is a four-crate Cargo workspace, split into **controller** and **application**
+layers. The **repo root defaults to the host target**, so `cargo test` from the
+root "just works" with no flags:
 
-- **`crates/firmware`** — the firmware binary (`package = crimpdeq`). `no_std`/`no_main`,
-  built for `thumbv7em-none-eabihf`. Depends on `embassy-nrf`, Nordic MPSL/SDC, `trouble-host`,
-  `embassy`, and on `crimpdeq-core`. Its own `crates/firmware/.cargo/config.toml` sets
-  the chip target, linker flags and the `probe-rs` runner, so building and flashing are
-  natural from that directory.
+```
+crates/core              crimpdeq-core             no HAL, host-tested
+  ├─ sensor/ progressor/ resample/ rfd/ calibration/ status/ battery/ rates/
+  ├─ platform/           the PORTS the board implements
+  └─ app/                the policy loops, generic over those ports
+                                    ▲
+crates/board-nrf52840    crimpdeq-board-nrf52840   every port, and nothing above
+  pins, sensors, ble, storage, status_led, usb_diag, hx711,
+  bind_interrupts!, NVIC priorities, FICR, and Board::init
+                                    ▲
+crates/firmware          crimpdeq (bin)            ~200 lines
+  panic/HardFault/DefaultHandler, one task shim per loop, the policy consts
+```
+
 - **`crates/core`** (`package = crimpdeq-core`) — hardware-agnostic logic, unit-tested
   on the host. It is `no_std` in normal builds (`#![cfg_attr(not(test), no_std)]`) but
   compiles and tests on the host, so it carries no HAL/`trouble-host`/`embassy`/
-  `defmt` dependency. The firmware plugs concrete hardware types in; tests plug mocks in.
-  Logic is extracted here **as the firmware adopts it** — nothing is mirrored that the
-  firmware doesn't use.
+  `defmt` dependency. `platform/` holds the ports a controller implements; `app/`
+  holds the loops written against them.
+- **`crates/board-nrf52840`** (`package = crimpdeq-board-nrf52840`) — the Seeed Studio
+  XIAO nRF52840 controller. Owns `embassy-nrf`, Nordic MPSL/SDC, `trouble-host` and
+  every peripheral. Also carries the three bench probe binaries, which drive
+  peripherals directly by design.
+- **`crates/firmware`** — the firmware binary (`package = crimpdeq`). `no_std`/`no_main`,
+  built for `thumbv7em-none-eabihf`. It names **no peripheral at all**: panic handlers,
+  task shims, `type Board`, and the build-time policy choices. Its own
+  `crates/firmware/.cargo/config.toml` sets the chip target, linker flags and the
+  `probe-rs` runner, so building and flashing are natural from that directory.
 - **`crates/hil`** (`package = crimpdeq-hil`) — the hardware-in-the-loop harness and
   the `crimpdeq` BLE client. Host-side `std`, needs a board attached, so its hardware
   tests are `#[ignore]`d and it is **not** a default workspace member: bare
-  `cargo test` stays fast and hardware-free. See
+  `cargo test` stays fast and hardware-free. It does **not** depend on
+  `crimpdeq-core`, which is what stops it being fooled by a moved constant. See
   [`crates/hil/README.md`](crates/hil/README.md).
+
+**The layering is enforced by cargo, not by convention.** `crimpdeq-core` cannot name
+a board crate because the dependency points the other way, so "no hardware in the
+application" is a property of the build graph. `tools/check-layering.sh` (a CI job)
+covers the half cargo cannot see — the binary quietly growing hardware code again.
+It strips comments before matching, deliberately: the useful prose in core says
+things like "core gains no dependency on embassy", and a guard that forced that
+sentence to be deleted would be making the docs worse to satisfy a regex.
+
+Adding a second controller is a sibling of `crates/board-nrf52840` with the same
+public surface — `ports::*` plus `Board::init` — and no change above it.
 
 Build profiles (`[profile.*]`) live in the **root** `Cargo.toml`: Cargo ignores profiles
 declared in a non-root workspace member, so keeping them at the root is what actually
-applies the firmware's release optimization settings.
+applies the firmware's release optimization settings. `lto = "thin"` rather than `fat`
+is a workaround for LLVM heap corruption when linking this image on Windows, and it
+costs roughly 4 KB of `.text` in cross-crate inlining across the board boundary.
 
 ## Why `no_std` / `no_main`
 
@@ -110,7 +142,7 @@ cargo run --release                     # flash + RTT logs via probe-rs and exte
 
 # No probe attached? Flash over USB DFU and read the firmware's own console.
 # Needs no reset button: the running firmware resets itself into the factory
-# bootloader on a 1200-baud touch. See `crates/firmware/src/usb_diag.rs`.
+# bootloader on a 1200-baud touch. See `crates/board-nrf52840/src/usb_diag.rs`.
 cargo run -p crimpdeq-hil --bin flash
 cargo run -p crimpdeq-hil --bin monitor
 
@@ -141,8 +173,9 @@ Three layers of test, and each catches what the others cannot:
 
 | Layer | Command | Catches |
 | ----- | ------- | ------- |
-| Host unit tests | `cargo test` | Logic: resampling arithmetic, pacing schedule, waveform shapes, protocol codec, calibration |
+| Host unit tests | `cargo test` | Logic: the device state machine, every application loop, resampling arithmetic, pacing schedule, waveform shapes, protocol codec, calibration |
 | Compile-time guards | CI `rate-guards` job | Configurations that must not build (a fractional rate ratio) |
+| Layering | `bash tools/check-layering.sh` | Hardware code leaking back into the binary, or a HAL into `crimpdeq-core` |
 | Hardware-in-the-loop | `cargo test -p crimpdeq-hil -- --ignored` | Anything needing a real executor, radio and clock |
 
 The third layer is not optional insurance. The mock load cell once returned samples
@@ -154,7 +187,7 @@ executor. Only silicon showed it.
 ## Boards
 
 This branch has one board feature: `board-xiao-nrf52840` (the default), covering both
-the XIAO nRF52840 and Sense variants. `crates/firmware/src/board.rs` is the single place
+the XIAO nRF52840 and Sense variants. `crates/board-nrf52840/src/pins.rs` is the single place
 GPIOs are named. Battery measurement uses the built-in divider on P0.31 and holds its
 active-low enable, P0.14, low while sampling.
 
@@ -175,7 +208,7 @@ cargo build --release
 ## Sensors
 
 The load-cell ADC is selected at compile time by a mutually-exclusive `sensor-*` feature; the
-default is the bit-banged HX711 (upstream behavior). `crates/firmware/src/sensor.rs` resolves
+default is the bit-banged HX711 (upstream behavior). `crates/board-nrf52840/src/sensors.rs` resolves
 the concrete driver and the BLE packet size; register-based drivers live in
 `crates/core::sensor` (host-tested with a mock bus).
 
@@ -210,7 +243,7 @@ cargo build --release --no-default-features \
 ## ADC rate vs. report rate
 
 **The ADC acquisition rate and the rate reported to the Tindeq API are independent.**
-`crates/firmware/src/rates.rs` resolves both at compile time and
+`crates/board-nrf52840/src/rates.rs` resolves both at compile time and
 `crimpdeq_core::resample::Decimator` bridges them.
 
 Every sensor — real or mocked — feeds **one** chain:
@@ -531,16 +564,27 @@ Delivered as a stack of small branches off `main`, **restructure first**:
 5. **`feat/sensor-ads1220`** — ADS1220 (SPI) driver with a ratiometric reference + mock-SPI
    tests; compile-time sample rate (`ads-rate-90`/`ads-rate-1000`).
 
+6. **`refactor/controller-layers`** (this branch) — split the controller from the
+   application. `crimpdeq-core` gains `platform/` (the ports) and `app/` (the policy
+   loops written against them); `crates/board-nrf52840` takes every peripheral; the
+   binary drops to ~200 lines and names none. Host tests 138 -> 288.
+
 Each sensor is selected at compile time by a mutually-exclusive `sensor-*` feature. The
 default build is XIAO nRF52840 + HX711 + both status LEDs.
-The bit-banged HX711 stays a firmware-native driver (its microsecond timing, critical
+The bit-banged HX711 stays a board-native driver (its microsecond timing, critical
 sections and readiness timeout are device-specific); only its calibration lives in core.
 
 ## Current state, open defects and open questions
 
-Branch `controller/nrf52840` was created from the prior working revision and is
-**committed and pushed**. Host tests: 138 in `crates/core`; default HX711,
-NAU7802-320, ADS1220-1000, and dual-LED test mode builds compile.
+Branch `refactor/controller-layers` carries the controller/application split and is
+**committed** (not pushed). Host tests: **288** in `crates/core`; all eight firmware
+configurations build and are clippy clean at `-D warnings`.
+
+The refactor landed in six steps, each committed on its own and each gated on
+hardware at 25/25 with **no HIL test edited** — which is what makes "behaviour
+unchanged" a measurement rather than a claim. The default test-mode image grew
+3.1% overall (204,204 -> 210,628 bytes), almost all of it the `.text` cost of
+cross-crate inlining lost at the board boundary under thin LTO.
 
 On nRF52840 hardware, as of the second session: **the port works.** 25 of 25 HIL
 tests pass in the default 80 Hz configuration, and `measure` reports 80.00 Hz
@@ -731,7 +775,7 @@ blocking, and none should be written up as passing until someone runs it.
 - **No SWD probe is attached to the nRF52840 board, and the chip has no USB
   Serial/JTAG peripheral** — the free `esp-println` channel the ESP32-C3 build
   relied on does not exist here. The replacement is the firmware's own USB CDC
-  console (`crates/firmware/src/usb_diag.rs`, feature `usb-diag`), read from the
+  console (`crates/board-nrf52840/src/usb_diag.rs`, feature `usb-diag`), read from the
   host with `cargo run -p crimpdeq-hil --bin monitor`. It comes up *before* the
   SoftDevice, retains panics across a reset, and reports a hang through a
   watchdog armed before `embassy_nrf::init`. Never diagnose this board by LED

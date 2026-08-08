@@ -5,7 +5,7 @@ client. It can do everything the Tindeq app does, but manually — which makes i
 the right tool for checking whether the *firmware* is correct, independently of
 whether any particular app likes it.
 
-Everything here is derived from [`crates/firmware/src/ble.rs`](../../crates/firmware/src/ble.rs)
+Everything here is derived from [`crates/board-nrf52840/src/ble.rs`](../../crates/board-nrf52840/src/ble.rs)
 and [`crates/core/src/progressor.rs`](../../crates/core/src/progressor.rs).
 
 ---
