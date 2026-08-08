@@ -413,6 +413,61 @@ fn the_application_names_no_hal() {
 }
 
 #[test]
+fn the_application_names_no_board() {
+    // The HAL guard above catches a board's *dependencies* leaking into the
+    // application. This catches a subtler thing: code that takes no hardware
+    // dependency at all but is still written for one named controller.
+    //
+    // `crimpdeq_core::battery` held `xiao_nrf52840_battery_mv` and an ESP32-C3
+    // divider — pure integer arithmetic, no HAL, host-tested, and every guard
+    // green. They were still board code sitting in the hardware-agnostic crate,
+    // and the tell was in the name.
+    //
+    // The tokens come from the board directory names rather than a list, so a
+    // new controller is covered the moment its crate exists — which is also the
+    // moment someone is most likely to reach for "just this one constant".
+    let tokens: Vec<String> = board_crates()
+        .iter()
+        .filter_map(|board| board.file_name()?.to_str())
+        .flat_map(|name| name.split('-'))
+        .map(str::to_lowercase)
+        .collect();
+
+    let mut violations = Vec::new();
+    for path in rust_sources(&repo_root().join("crates/core/src")) {
+        let source = fs::read_to_string(&path).expect("read a source file");
+        // Comments and string literals go, as everywhere else here: prose
+        // explaining *why* a board is not named — which the module docs in
+        // `battery.rs` now do at length — is the opposite of a violation.
+        let code = strip_comments_and_strings(&source).to_lowercase();
+        for (number, line) in code.lines().enumerate() {
+            for token in &tokens {
+                // Substring, not whole-identifier: the name that started this
+                // was `xiao_nrf52840_battery_mv`, where every token is welded
+                // to its neighbours by underscores.
+                if line.contains(token.as_str()) {
+                    violations.push(format!(
+                        "  {}:{}  names the board `{token}`",
+                        relative(&path),
+                        number + 1,
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "the application names a specific controller:\n{}\n\nTake the board's \
+         numbers as parameters and let the board name them — see \
+         `battery_mv_from_counts` and `BoardBattery`'s constants. That keeps \
+         the arithmetic host-tested, which moving it into a `no_std` board \
+         crate would not.",
+        violations.join("\n"),
+    );
+}
+
+#[test]
 fn the_application_declares_no_hardware_dependency() {
     // The build-graph half. Cargo already makes this impossible to violate by
     // accident — `crimpdeq-core` cannot name a board crate it does not depend on

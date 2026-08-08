@@ -1,27 +1,57 @@
-//! Battery voltage conversion.
+//! When to warn that the battery is empty, and the arithmetic to read one.
+//!
+//! # What is here and what is not
+//!
+//! This module used to hold two *named boards'* conversions —
+//! `xiao_nrf52840_battery_mv` and an ESP32-C3 divider — which is the same
+//! breach the load-cell drivers had one layer up: a hardware-agnostic crate
+//! that knew which hardware it was talking about.
+//!
+//! The straightforward fix, moving each into its board crate, would have cost
+//! both their tests: a board crate is `no_std`, builds for `thumbv7em`, and
+//! cannot run on the host at all. So the *arithmetic* stayed and the *identity*
+//! left. What is below describes a resistor divider and a ratiometric ADC in
+//! general; the reference voltage, the count range and the divider ratio are
+//! numbers a board passes in and names for itself.
+//!
+//! Which is arguably where the line always was. A divider is not a board any
+//! more than I2C is — see `sensor/hx711.rs` for the same argument about a
+//! protocol.
 
-/// Convert a measured ADC voltage (millivolts) to the battery voltage
-/// (millivolts) through the on-board resistor divider.
+/// Battery millivolts from a ratiometric ADC reading in counts.
 ///
-/// The divider is `R1 = 33 kΩ`, `R2 = 10 kΩ`, so
-/// `V_battery = V_adc * (R1 + R2) / R2 = V_adc * 43 / 10`.
-pub fn battery_mv_from_adc(adc_mv: u32) -> u32 {
-    adc_mv * 43 / 10
+/// `raw` counts out of `full_scale_counts` span `full_scale_mv` at the ADC
+/// input, which sits below a divider attenuating by `divider_ratio`. Rounds to
+/// nearest rather than truncating, and treats a negative count as zero: a
+/// converter can read slightly below its own zero, and that is not a negative
+/// battery.
+///
+/// The XIAO nRF52840, for example, is `(raw, 4095, 3600, 3)` — a 12-bit SAADC
+/// against the 0.6 V internal reference at 1/6 gain, through the module's
+/// built-in ~3:1 divider. Those four numbers live in that board's crate.
+pub fn battery_mv_from_counts(
+    raw: i16,
+    full_scale_counts: u32,
+    full_scale_mv: u32,
+    divider_ratio: u32,
+) -> u32 {
+    let counts = full_scale_counts.max(1) as u64;
+    let raw = raw.max(0) as u64;
+    ((raw * full_scale_mv as u64 * divider_ratio as u64 + counts / 2) / counts) as u32
 }
 
-/// Convert a 12-bit nRF52840 SAADC reading from the XIAO's built-in battery
-/// divider to battery millivolts.
+/// Battery millivolts from a divider output already expressed in millivolts.
 ///
-/// SAADC uses the 0.6 V internal reference at 1/6 gain (3.6 V full scale). The
-/// XIAO divider is approximately 3:1 (1 MΩ over 510 kΩ), so the battery voltage
-/// is `raw / 4095 * 3600 mV * 3`.
-pub fn xiao_nrf52840_battery_mv(raw: i16) -> u32 {
-    const SAADC_MAX: u64 = 4095;
-    const SAADC_FULL_SCALE_MV: u64 = 3600;
-    const DIVIDER_RATIO: u64 = 3;
-
-    let raw = raw.max(0) as u64;
-    ((raw * SAADC_FULL_SCALE_MV * DIVIDER_RATIO + SAADC_MAX / 2) / SAADC_MAX) as u32
+/// For a converter whose HAL hands back a calibrated voltage rather than raw
+/// counts. `V_battery = V_adc * (high + low) / low`, the ordinary unloaded
+/// divider equation — a 33 kΩ over 10 kΩ pair scales by 4.3.
+///
+/// No board on this branch has one; it is kept because it is the other half of
+/// the same arithmetic, it is tested, and a second controller that measures its
+/// pack this way should not have to rediscover it.
+pub fn battery_mv_through_divider(adc_mv: u32, high_ohms: u32, low_ohms: u32) -> u32 {
+    let low = low_ohms.max(1) as u64;
+    ((adc_mv as u64 * (high_ohms as u64 + low)) / low) as u32
 }
 
 /// Battery voltage below which the pack is treated as empty, in millivolts.
@@ -295,20 +325,56 @@ mod tests {
         }
     }
 
+    /// A 33 kΩ over 10 kΩ divider scales by 4.3.
     #[test]
-    fn divider_scales_by_4_point_3() {
-        assert_eq!(battery_mv_from_adc(1000), 4300);
-        assert_eq!(battery_mv_from_adc(0), 0);
+    fn a_resistor_divider_scales_by_its_own_ratio() {
+        assert_eq!(battery_mv_through_divider(1000, 33_000, 10_000), 4300);
+        assert_eq!(battery_mv_through_divider(0, 33_000, 10_000), 0);
         // 977 mV at the ADC -> ~4.2 V battery.
-        assert_eq!(battery_mv_from_adc(977), 4201);
+        assert_eq!(battery_mv_through_divider(977, 33_000, 10_000), 4201);
+        // A 1:1 divider halves the pack, so the reading doubles.
+        assert_eq!(battery_mv_through_divider(2000, 10_000, 10_000), 4000);
     }
 
+    /// A zero denominator would be a divide-by-zero panic. It cannot happen
+    /// with constants read off a schematic, which is exactly why it would go
+    /// unnoticed until the one build that got it wrong panicked on the bench —
+    /// and a panic in the battery task takes the whole device down.
+    ///
+    /// Both clamp to 1 instead. The results are nonsense, and deliberately so:
+    /// nonsense is visible in a log where a dead device is not.
     #[test]
-    fn xiao_nrf_saadc_scales_the_builtin_divider() {
-        assert_eq!(xiao_nrf52840_battery_mv(0), 0);
-        assert_eq!(xiao_nrf52840_battery_mv(-1), 0);
-        assert_eq!(xiao_nrf52840_battery_mv(4095), 10_800);
-        // A 4.2 V pack appears as 1.4 V at AIN7: about 1592 counts.
-        assert!((xiao_nrf52840_battery_mv(1592) as i32 - 4200).abs() <= 2);
+    fn a_zero_denominator_does_not_divide_by_zero() {
+        assert_eq!(battery_mv_through_divider(1000, 33_000, 0), 33_001_000);
+        assert_eq!(battery_mv_from_counts(100, 0, 3600, 3), 1_080_000);
+    }
+
+    /// The numbers a XIAO nRF52840 passes in: a 12-bit SAADC against the 0.6 V
+    /// internal reference at 1/6 gain (3.6 V full scale), through the module's
+    /// built-in ~3:1 divider.
+    #[test]
+    fn a_ratiometric_reading_scales_by_reference_and_divider() {
+        let pack_mv = |raw| battery_mv_from_counts(raw, 4095, 3600, 3);
+
+        assert_eq!(pack_mv(0), 0);
+        assert_eq!(pack_mv(4095), 10_800);
+        // A 4.2 V pack appears as 1.4 V at the input: about 1592 counts.
+        assert!((pack_mv(1592) as i32 - 4200).abs() <= 2);
+    }
+
+    /// A converter can read a little below its own zero. That is noise, not a
+    /// battery with negative voltage, and it must not wrap when cast.
+    #[test]
+    fn a_negative_count_reads_as_zero_rather_than_wrapping() {
+        assert_eq!(battery_mv_from_counts(-1, 4095, 3600, 3), 0);
+        assert_eq!(battery_mv_from_counts(i16::MIN, 4095, 3600, 3), 0);
+    }
+
+    /// Rounding to nearest rather than truncating: a whole millivolt of bias on
+    /// every reading would sit right on top of a 150 mV hysteresis band.
+    #[test]
+    fn counts_round_to_the_nearest_millivolt() {
+        // 1 count of 4095 across 3600 mV x 3 is 2.637 mV, so it rounds to 3.
+        assert_eq!(battery_mv_from_counts(1, 4095, 3600, 3), 3);
     }
 }

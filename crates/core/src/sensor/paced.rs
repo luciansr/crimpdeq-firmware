@@ -60,13 +60,18 @@ pub trait Pacer {
 /// second spent stopped left `rate_hz` ticks already due. The next run then read
 /// them back to back, as fast as the CPU could synthesise samples.
 ///
-/// Measured on a XIAO ESP32-C3 at 320 Hz: a 30 s pause made the following run
-/// dump ~9600 samples in under a second, overrun the 8-packet queue, log 2928
+/// Measured on hardware at 320 Hz: a 30 s pause made the following run dump
+/// ~9600 samples in under a second, overrun the 8-packet queue, log 2928
 /// dropped packets blamed on BLE, and open its timeline ~30 s from zero — the
 /// first delivered timestamp was 6 439 062 µs where the API contract says 1562 µs.
 /// Everything downstream still looked perfect, because counter-derived
 /// timestamps stay evenly spaced no matter how fast the samples behind them
 /// arrive.
+///
+/// (The capture came from the controller this firmware was ported *from*. The
+/// controller is not the point and naming it here would date the note; the
+/// arithmetic below is the same on any of them, which is why it is tested here
+/// rather than on a board.)
 ///
 /// Real drivers cannot do this: they wait on DRDY and the converter has no
 /// backlog to hand back. It is a mock-only failure — and a mock that

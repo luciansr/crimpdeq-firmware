@@ -109,6 +109,19 @@ impl BoardBattery {
     /// Settling time between conversions.
     const SETTLE_MS: u64 = 10;
 
+    // The four numbers that turn a SAADC count into a pack voltage. They are
+    // this board's — the reference and gain come from how `Board::init`
+    // configures the converter, the ratio from the resistors Seeed fitted — so
+    // they are named here, and `crimpdeq_core::battery` is handed them rather
+    // than knowing them. The arithmetic they feed is host-tested there, which a
+    // `no_std` board crate could not do.
+    /// Full-scale count of the 12-bit SAADC.
+    const SAADC_FULL_SCALE_COUNTS: u32 = 4095;
+    /// Input range: the 0.6 V internal reference at 1/6 gain.
+    const SAADC_FULL_SCALE_MV: u32 = 3600;
+    /// The XIAO's built-in battery divider, ~1 MΩ over 510 kΩ.
+    const DIVIDER_RATIO: u32 = 3;
+
     /// Take ownership of the ADC channel and the divider enable.
     pub fn new(adc: Saadc<'static, 1>, enable: Output<'static>) -> Self {
         Self {
@@ -129,7 +142,12 @@ impl BatterySensor for BoardBattery {
         }
         let raw = (total / Self::OVERSAMPLES as i32) as i16;
         defmt::debug!("SAADC battery raw: {:?}", raw);
-        crimpdeq_core::battery::xiao_nrf52840_battery_mv(raw)
+        crimpdeq_core::battery::battery_mv_from_counts(
+            raw,
+            Self::SAADC_FULL_SCALE_COUNTS,
+            Self::SAADC_FULL_SCALE_MV,
+            Self::DIVIDER_RATIO,
+        )
     }
 }
 
