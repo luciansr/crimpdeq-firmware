@@ -138,7 +138,27 @@ async fn measurement_task(channels: &'static DataPointChannels, load_cell: senso
         rates::REPORT_RATE_HZ,
         MEASUREMENT_POLICY,
     )
-    .run()
+    .run_with(|step| {
+        // Only the run boundary, which carries the previous run's drop count.
+        // Anything per-sample would be logging at the report rate.
+        //
+        // Worded as a queue overflow rather than as "BLE could not keep up",
+        // which is what this line used to say. It was wrong once already — the
+        // 2928 drops that message blamed on the radio were the mock's pacer
+        // replaying an idle gap as a burst, and the radio was innocent. A
+        // diagnostic that names a cause it cannot observe sends people to the
+        // wrong place; this one names what actually happened.
+        if let app::measurement::Step::StartedRun(dropped) = step
+            && dropped > 0
+        {
+            board::diag!(
+                "measurement: the previous run discarded {} packet(s) — the queue \
+                 filled faster than it drained at {} Hz",
+                dropped,
+                rates::REPORT_RATE_HZ
+            );
+        }
+    })
     .await
 }
 

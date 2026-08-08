@@ -225,3 +225,71 @@ open deliberately: it costs battery life on a device left connected, and that is
 product decision.
 
 **Related:** [`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) §2 and §3.
+
+---
+
+## 5. `decimate-25` (1000 → 40 Hz) drops ~15% of its packets on the device — *confirmed*
+
+The last unrun rate configuration, run for the first time on the nRF52840. It
+fails 2 of 25 HIL tests: `an_idle_link_drops_nothing` and
+`notification_rate_is_close_to_target`.
+
+**The resampler is not at fault, which is what this configuration was meant to
+test.** Averaging 25 input samples per reported sample is where an accumulator
+overflow or a rounding bias would surface first, and neither does. The reported
+stream is exactly right:
+
+```
+observed report rate 40.00 Hz  (configured 40 Hz, error +0.00%)
+first timestamp      12500 us  (expected 12500 us, the centre of the first window)
+timestamp spacing    25000.0 us mean, 25000..25000 us range
+timestamp jitter     0.00 us stdev
+monotonicity         0 backwards, 0 duplicate stamps
+malformed packets    0
+```
+
+What is wrong is that packets go missing. Across four runs the device delivered
+**16.8–17.0 notifications/s against the 20/s it produces** — a shortfall too
+consistent to be noise, and just over the test's 15% tolerance.
+
+**The device is discarding them itself**, not losing them in transit. The
+firmware's own counter says so:
+
+```
+measurement: the previous run discarded 16 packet(s) — the queue filled faster
+than it drained at 40 Hz
+```
+
+That distinction matters, and it was not available until this run: the
+controller/application refactor (`c3646bd`) dropped the warning on the floor —
+`Measurement::run` discarded every `Step`, including the one carrying the count
+— so a device shedding 15% of its output reported nothing at all. Restored via
+`run_with`, and worded as a queue overflow rather than as "BLE could not keep
+up", which is what it used to say and which was wrong the one time it fired
+loudly (issue 3: the radio was innocent).
+
+**Not root-caused.** The obvious reading is that ~16.9/s is one notification per
+connection event at roughly a 59 ms interval, and 20 packets/s cannot fit
+through that. Against it: `fast` (1000 → 1000 Hz) sustains ~45 notifications/s
+and passes 25 of 25, so there is no hard per-second ceiling — which means the
+explanation is about how the queue drains rather than how fast it can. The
+connection parameters this configuration negotiates have not been captured.
+
+Worth noting that `SAMPLES_PER_PACKET` targets ~16 packets/s and this
+configuration is the one that lands furthest above it while still using small
+packets: 40 Hz → 2 samples → 20 packets/s. Whether the fix is packet sizing,
+connection-parameter negotiation, or drain policy is exactly what is not yet
+established.
+
+**Reproduce** (nRF52840, no probe needed):
+
+```bash
+cargo run -p crimpdeq-hil --bin flash -- --no-monitor \
+  --features board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-40,status-led,usb-diag
+cargo run -p crimpdeq-hil --bin monitor -- --send clear
+CRIMPDEQ_HIL_NO_FLASH=1 CRIMPDEQ_HIL_CONFIG=decimate-25 \
+  cargo test -p crimpdeq-hil -- --ignored --test-threads=1
+```
+
+Every other configuration — `default`, `decimate-2`, `decimate-4`, native 320,
+and `fast` — is 25 of 25.

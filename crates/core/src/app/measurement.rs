@@ -334,11 +334,31 @@ impl<L: Sensor, S: StateCell, K: PacketSink, D: DelayNs, const N: usize>
         }
     }
 
-    /// Measure forever.
-    pub async fn run(mut self) -> ! {
+    /// Measure forever, reporting each [`Step`] to `observe`.
+    ///
+    /// The application returns outcomes and the board logs them — which only
+    /// works if someone is listening. `run` threw every `Step` away, and with it
+    /// the dropped-packet count, so a device that was discarding measurements
+    /// under backpressure said nothing at all about it. That is how a
+    /// configuration reaches 15% packet loss and still looks healthy from the
+    /// console.
+    ///
+    /// `observe` runs on the measurement task between samples, so it must not
+    /// block. Logging a run boundary is the intended use; logging every
+    /// `Reported` step at 1000 Hz is not.
+    pub async fn run_with(mut self, mut observe: impl FnMut(Step)) -> ! {
         loop {
-            self.step().await;
+            observe(self.step().await);
         }
+    }
+
+    /// Measure forever, ignoring the outcome of each step.
+    ///
+    /// Kept for callers with nowhere to log to. Prefer
+    /// [`run_with`](Self::run_with): a silent measurement loop cannot tell you
+    /// it is dropping packets.
+    pub async fn run(self) -> ! {
+        self.run_with(|_| {}).await
     }
 
     /// One pass: read the state, act on it, and take at most one conversion.
