@@ -237,6 +237,21 @@ mod mock {
         }
     }
 
+    /// The waveform, reachable through the port the measurement loop uses.
+    ///
+    /// The inherent methods above stay for local callers; this is what satisfies
+    /// `crimpdeq_core::sensor::Sensor`, whose test-mode bound is what stops a
+    /// real driver ever being paired with the vendor test opcode.
+    impl crimpdeq_core::sensor::Configurable for MockSensor<'_> {
+        fn config(&self) -> &WaveformConfig {
+            MockSensor::config(self)
+        }
+
+        fn set_config(&mut self, config: WaveformConfig) {
+            MockSensor::set_config(self, config)
+        }
+    }
+
     impl LoadCell for MockSensor<'_> {
         type Error = <MockLoadCell<crate::storage::FlashStorage> as LoadCell>::Error;
 

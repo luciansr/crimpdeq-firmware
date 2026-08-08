@@ -5,13 +5,9 @@ use core::cell::RefCell;
 
 use crimpdeq_core::{
     app,
-    // `Clock`, `PacketSink` and `StateCell` are in scope for their methods: what
-    // is left in this file still reads the clock, queues responses and touches
-    // the device state through the ports rather than around them.
-    platform::{Clock, PacketSink, StateCell},
-    progressor::Response,
-    resample::Decimator,
-    sensor::LoadCell,
+    // In scope for their methods: what is left in this file still reads the
+    // clock and touches the device state, and does both through the ports.
+    platform::{Clock, StateCell},
 };
 use critical_section::Mutex;
 use defmt::{debug, error, info, warn};
@@ -78,17 +74,7 @@ unsafe fn DefaultHandler(irqn: i16) -> ! {
 // the same feature flag, but as a value the application can be tested with.
 use crate::{
     ble::{BleP, Resources, Server, advertising_data, init_controller, scan_response_data},
-    progressor::{
-        CalibrationPoint,
-        ControlOpCode,
-        DataPointChannels,
-        DeviceState,
-        MAX_CALIBRATION_POINTS,
-        MeasurementTaskStatus,
-        RfdMode,
-        SleepState,
-        WeightMeasurementBatch,
-    },
+    progressor::{ControlOpCode, DataPointChannels, DeviceState},
     rates::{
         ADC_RATE_HZ,
         DATA_POINT_QUEUE_DEPTH,
@@ -171,6 +157,16 @@ const SLEEP_POLICY: app::sleep::Policy = if cfg!(feature = "test-mode") {
     app::sleep::Policy::BENCH
 } else {
     app::sleep::Policy::PRODUCTION
+};
+
+/// Whether this build zeroes the cell at boot.
+///
+/// A real cell boots unloaded; a mock boots mid-waveform, so taring adopts the
+/// generator's own output as zero and shifts every reported load.
+const MEASUREMENT_POLICY: app::measurement::Policy = if cfg!(feature = "test-mode") {
+    app::measurement::Policy::BENCH
+} else {
+    app::measurement::Policy::PRODUCTION
 };
 
 /// Factory-programmed 64-bit nRF device ID, shortened to the six bytes used by
@@ -874,376 +870,19 @@ async fn battery_voltage_task(
 #[embassy_executor::task]
 async fn measurement_task(
     channels: &'static DataPointChannels,
-    mut load_cell: sensor::Sensor<'static>,
-) {
-    // A real cell boots unloaded, so taring against whatever it reads is right.
-    // The mock boots mid-waveform: its `tare()` averages the live signal, so the
-    // generator's own output becomes the zero point and every reported load is
-    // shifted by whatever the waveform happened to be doing at boot. A sine
-    // zeroed at its 25 kg mean plots half its cycle negative — which is what an
-    // app showed — and a hangboard zeroed on its plateau would be worse still.
-    //
-    // Skipping it makes reported kilograms equal generated kilograms, which is
-    // the whole point of a mock. An explicit tare from the app is untouched and
-    // still behaves like a real cell.
-    #[cfg(not(feature = "test-mode"))]
-    if let Err(e) = load_cell.tare().await {
-        error!("Initial tare failed: {:?}", defmt::Debug2Format(&e));
-    }
-    let mut measurement_buffer = WeightMeasurementBatch::new();
-    let mut sensor_powered_down = false;
-
-    // The one place acquisition is turned into reporting. Every sensor — real or
-    // mocked — feeds this same decimator; nothing else in the firmware knows the
-    // two rates can differ.
-    let mut decimator = Decimator::new(ADC_RATE_HZ, REPORT_RATE_HZ);
-    let mut last_epoch = 0u32;
-    // Peak rate of force development, fed from the same reported samples rather
-    // than from a second acquisition path.
-    let mut rfd = crimpdeq_core::rfd::PeakTracker::new();
-    let mut last_rfd_epoch = 0u32;
-    // Packets discarded because BLE could not keep up. Reported rather than
-    // hidden: a gap in the timestamps is the client's only other clue.
-    let mut dropped_packets = 0u32;
-
-    loop {
-        // Get current device state
-        let (sleep_state, status, epoch, rfd_mode, rfd_epoch) = STATE.with(|state| {
-            (
-                state.sleep_state,
-                state.measurement_status,
-                state.measurement_epoch,
-                state.rfd_mode,
-                state.rfd_epoch,
-            )
-        });
-
-        // A fresh peak-RFD request discards whatever the previous one saw.
-        if rfd_epoch != last_rfd_epoch {
-            rfd.reset();
-            last_rfd_epoch = rfd_epoch;
-        }
-
-        // A new measurement run restarts the resampler, so reported timestamps
-        // always begin at the centre of the first output window.
-        if epoch != last_epoch {
-            decimator.reset();
-            measurement_buffer.clear();
-
-            // Tell the sensor too, rather than only the resampler. A driver that
-            // keeps a schedule of its own has not been polled since the last run
-            // ended, and the gap must not be repaid as a burst of samples over
-            // the first moments of this one; the mock also restarts its waveform
-            // here, so a run opens at rest instead of halfway up a plateau.
-            // A no-op for the real drivers, which wait on the converter.
-            load_cell.start_run();
-            if dropped_packets > 0 {
-                warn!(
-                    "Previous run dropped {} packet(s): BLE could not keep up with {} Hz reporting",
-                    dropped_packets, REPORT_RATE_HZ
-                );
-                dropped_packets = 0;
-            }
-            last_epoch = epoch;
-        }
-
-        #[cfg(feature = "test-mode")]
-        {
-            let pending = STATE.with_mut(|state| state.pending_test_command.take());
-            if let Some(command) = pending {
-                apply_test_command(command, &mut load_cell, channels).await;
-            }
-        }
-
-        if sensor_powered_down && sleep_state == SleepState::Awake {
-            info!("Waking sensor after sleep request was cancelled");
-            if let Err(e) = load_cell.power_up().await {
-                error!("Failed to power up sensor: {:?}", defmt::Debug2Format(&e));
-            }
-            sensor_powered_down = false;
-        }
-
-        match sleep_state {
-            SleepState::Requested(reason) => {
-                if !sensor_powered_down {
-                    info!(
-                        "Powering down sensor before deep sleep: {:?}",
-                        defmt::Debug2Format(&reason)
-                    );
-                    measurement_buffer.clear();
-                    if let Err(e) = load_cell.power_down().await {
-                        error!("Failed to power down sensor: {:?}", defmt::Debug2Format(&e));
-                    }
-                    sensor_powered_down = true;
-                    STATE.with_mut(|state| {
-                        state.mark_sleep_ready();
-                    });
-                }
-                Timer::after(Duration::from_millis(20)).await;
-                continue;
-            }
-            SleepState::Ready(_) => {
-                Timer::after(Duration::from_millis(50)).await;
-                continue;
-            }
-            SleepState::Awake => {}
-        }
-
-        match status {
-            MeasurementTaskStatus::Disabled => {
-                // Flush whatever partial batch the last run left behind.
-                if !measurement_buffer.is_empty() {
-                    channels.try_send_measurement(&measurement_buffer);
-                    measurement_buffer.clear();
-                }
-            }
-            MeasurementTaskStatus::Tare => {
-                // Perform taring operation
-                if let Err(e) = load_cell.tare().await {
-                    error!("Tare failed: {:?}", defmt::Debug2Format(&e));
-                }
-
-                STATE.with_mut(|state| {
-                    state.measurement_status = MeasurementTaskStatus::Disabled;
-                });
-            }
-            MeasurementTaskStatus::Enabled => {
-                // Acquire one raw conversion. This call also paces the loop:
-                // every driver waits for the ADC's data-ready signal, so the
-                // loop runs at the acquisition rate without a timer.
-                let raw = match load_cell.read_raw().await {
-                    Ok(raw) => raw,
-                    Err(e) => {
-                        error!(
-                            "Failed to read weight measurement: {:?}",
-                            defmt::Debug2Format(&e)
-                        );
-                        continue;
-                    }
-                };
-
-                // Average in integers; convert to kilograms only when a bin
-                // completes, so the float work happens at the report rate.
-                let Some(output) = decimator.push(raw) else {
-                    continue;
-                };
-                let weight = load_cell.to_kg(output.raw);
-
-                STATE.with_mut(|state| {
-                    state.latest_load_kg = weight;
-                });
-
-                // Peak RFD rides along: the samples are already here, so it
-                // costs one pass rather than a second acquisition mode.
-                if let Some(mode) = rfd_mode {
-                    rfd.push(weight, output.timestamp_us);
-                    if rfd.is_complete(output.timestamp_us) {
-                        let peak = rfd.peak().unwrap_or(crimpdeq_core::rfd::RfdPeak {
-                            kg_per_second: 0.0,
-                            timestamp_us: output.timestamp_us,
-                        });
-                        info!(
-                            "Peak RFD: {} kg/s at {} us",
-                            peak.kg_per_second, peak.timestamp_us
-                        );
-                        let response = match mode {
-                            RfdMode::Single => {
-                                Response::RfdPeak(peak.kg_per_second, peak.timestamp_us)
-                            }
-                            RfdMode::Series => {
-                                Response::RfdPeakSeries(peak.kg_per_second, peak.timestamp_us)
-                            }
-                        };
-                        channels.send_response(response).await;
-
-                        rfd.reset();
-                        if mode == RfdMode::Single {
-                            // One peak, then done — a series keeps going until
-                            // the client stops measuring.
-                            STATE.with_mut(|state| {
-                                state.stop_rfd();
-                            });
-                        }
-                    }
-                }
-
-                measurement_buffer.push((weight, output.timestamp_us));
-                if measurement_buffer.is_full() {
-                    // Never await here: blocking would stall acquisition and
-                    // silently time-compress the reported waveform.
-                    if channels.try_send_measurement(&measurement_buffer) {
-                        dropped_packets = dropped_packets.saturating_add(1);
-                    }
-                    measurement_buffer.clear();
-                }
-            }
-            MeasurementTaskStatus::Calibration(weight) => {
-                if !weight.is_finite() || weight < 0.0 {
-                    error!("Ignoring invalid calibration weight: {}", weight);
-                    STATE.with_mut(|state| {
-                        state.measurement_status = MeasurementTaskStatus::Disabled;
-                    });
-                    continue;
-                }
-
-                // Use the load cell's own calibration method to collect a calibration point
-                let calibration_point = match load_cell.perform_calibration().await {
-                    Ok(calibration_point) => calibration_point,
-                    Err(e) => {
-                        error!("Calibration sampling failed: {:?}", defmt::Debug2Format(&e));
-                        STATE.with_mut(|state| {
-                            state.measurement_status = MeasurementTaskStatus::Disabled;
-                        });
-                        continue;
-                    }
-                };
-                if !calibration_point.is_finite() {
-                    error!(
-                        "Ignoring invalid calibration raw point: {}",
-                        calibration_point
-                    );
-                    STATE.with_mut(|state| {
-                        state.measurement_status = MeasurementTaskStatus::Disabled;
-                    });
-                    continue;
-                }
-
-                let (calibration_points, calibration_point_count) = STATE.with_mut(|state| {
-                    let new_point: CalibrationPoint = (calibration_point, weight);
-                    if state.calibration_point_count < MAX_CALIBRATION_POINTS {
-                        let index = state.calibration_point_count;
-                        state.calibration_points[index] = new_point;
-                        state.calibration_point_count += 1;
-                    } else {
-                        warn!(
-                            "Calibration point buffer full (max {}), ignoring new point",
-                            MAX_CALIBRATION_POINTS
-                        );
-                    }
-
-                    // Disable measurement mode after capturing point
-                    state.measurement_status = MeasurementTaskStatus::Disabled;
-                    (state.calibration_points, state.calibration_point_count)
-                });
-
-                if calibration_point_count >= 2 {
-                    let points = &calibration_points[..calibration_point_count];
-                    if !load_cell.apply_multi_point_calibration(points) {
-                        error!("Failed to apply calibration points: {:?}", points);
-                    } else {
-                        notify_calibration_factor(channels, load_cell.current_calibration_factor())
-                            .await;
-                        notify_calibration_points(channels, points).await;
-                    }
-                } else {
-                    info!("Calibration needs at least two points before applying.");
-                }
-            }
-            MeasurementTaskStatus::DefaultCalibration => {
-                // Reset calibration to default values
-                if let Err(e) = load_cell.default_calibration_factor() {
-                    error!(
-                        "Error applying default calibration: {:?}",
-                        defmt::Debug2Format(&e)
-                    );
-                } else {
-                    notify_calibration_factor(channels, load_cell.current_calibration_factor())
-                        .await;
-                }
-                STATE.with_mut(|state| {
-                    state.calibration_point_count = 0;
-                    state.measurement_status = MeasurementTaskStatus::Disabled;
-                });
-            }
-            MeasurementTaskStatus::GetCalibration => {
-                match load_cell.get_calibration_factor() {
-                    Ok(factor) => {
-                        channels
-                            .send_response(Response::CalibrationFactor(factor))
-                            .await;
-                    }
-                    Err(e) => {
-                        error!(
-                            "Failed to read calibration factor: {:?}",
-                            defmt::Debug2Format(&e)
-                        );
-                    }
-                }
-
-                let (calibration_points, calibration_point_count) = STATE.with_mut(|state| {
-                    state.measurement_status = MeasurementTaskStatus::Disabled;
-                    (state.calibration_points, state.calibration_point_count)
-                });
-
-                notify_calibration_points(channels, &calibration_points[..calibration_point_count])
-                    .await;
-                if calibration_point_count > 0 {
-                    info!(
-                        "Calibration points: {:?}",
-                        &calibration_points[..calibration_point_count]
-                    );
-                } else {
-                    info!("Calibration points empty (possibly lost after device reset)");
-                }
-            }
-        }
-
-        // Add a short delay to prevent tight loops
-        if status == MeasurementTaskStatus::Disabled {
-            Timer::after(Duration::from_millis(10)).await;
-        }
-    }
-}
-
-/// Apply a queued test-mode command to the synthetic load cell.
-///
-/// Lives here rather than in the control-point handler because the sensor is
-/// owned by the measurement task; the handler only queues the command.
-#[cfg(feature = "test-mode")]
-async fn apply_test_command(
-    command: crimpdeq_core::progressor::TestCommand,
-    load_cell: &mut sensor::Sensor<'static>,
-    channels: &'static DataPointChannels,
-) {
-    use crimpdeq_core::progressor::{TestCommand, TestModeReport};
-
-    if command == TestCommand::QueryConfig {
-        let report = TestModeReport::new(
-            load_cell.config(),
-            ADC_RATE_HZ,
-            REPORT_RATE_HZ,
-            SAMPLES_PER_PACKET as u8,
-        );
-        channels
-            .send_response(Response::TestModeConfig(report))
-            .await;
-        return;
-    }
-
-    let mut config = *load_cell.config();
-    if command.apply(&mut config) {
-        load_cell.set_config(config);
-        info!("Test-mode waveform updated");
-    }
-}
-
-async fn notify_calibration_points(
-    channels: &'static DataPointChannels,
-    calibration_points: &[CalibrationPoint],
-) {
-    for (raw_value, weight) in calibration_points {
-        debug!("Notifying calibration point: {:?}", (raw_value, weight));
-        channels
-            .send_response(Response::CalibrationPoint(*raw_value, *weight))
-            .await;
-    }
-}
-
-async fn notify_calibration_factor(channels: &'static DataPointChannels, calibration_factor: f32) {
-    debug!("Notifying calibration factor: {:?}", calibration_factor);
-    channels
-        .send_response(Response::CalibrationFactor(calibration_factor))
-        .await;
+    load_cell: sensor::Sensor<'static>,
+) -> ! {
+    app::Measurement::<_, _, _, _, SAMPLES_PER_PACKET>::new(
+        load_cell,
+        STATE,
+        channels,
+        Delay,
+        ADC_RATE_HZ,
+        REPORT_RATE_HZ,
+        MEASUREMENT_POLICY,
+    )
+    .run()
+    .await
 }
 
 /// Serve GATT traffic for one connection, until it ends.

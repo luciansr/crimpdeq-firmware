@@ -49,7 +49,7 @@ pub mod sleep;
 
 pub use battery::Battery;
 pub use indicator::Indicator;
-pub use measurement::Pipeline;
+pub use measurement::{Measurement, Pipeline};
 pub use sleep::Sleep;
 
 /// Doubles shared by the loop tests above.

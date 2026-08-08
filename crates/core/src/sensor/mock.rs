@@ -115,6 +115,16 @@ impl<S: Storage> MockLoadCell<S> {
     }
 }
 
+impl<S: Storage> crate::sensor::Configurable for MockLoadCell<S> {
+    fn config(&self) -> &WaveformConfig {
+        MockLoadCell::config(self)
+    }
+
+    fn set_config(&mut self, config: WaveformConfig) {
+        MockLoadCell::set_config(self, config)
+    }
+}
+
 impl<S: Storage> LoadCell for MockLoadCell<S> {
     type Error = MockError;
 

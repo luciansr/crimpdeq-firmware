@@ -99,6 +99,40 @@ pub trait LoadCell {
     async fn power_down(&mut self) -> Result<(), Self::Error>;
 }
 
+/// A sensor whose synthetic waveform can be reconfigured while it runs.
+///
+/// Test-mode only, and separate from [`LoadCell`] because no real converter has
+/// anything to answer here: what a strain gauge reads is the load on it. The
+/// measurement loop needs it because the sensor is the one thing that task owns
+/// exclusively — a control-point write can only queue the command, never apply
+/// it.
+#[cfg(feature = "test-mode")]
+pub trait Configurable {
+    /// The waveform currently being generated.
+    fn config(&self) -> &waveform::WaveformConfig;
+
+    /// Replace the waveform.
+    fn set_config(&mut self, config: waveform::WaveformConfig);
+}
+
+/// What the measurement loop requires of a sensor.
+///
+/// One name so the loop has one bound, and the `#[cfg]` lives here rather than
+/// being duplicated across an entire `impl` block. In a production build this is
+/// exactly [`LoadCell`]; a test-mode build additionally requires
+/// [`Configurable`], which only the mock can satisfy — so a real driver can
+/// never be paired with the vendor test opcode by accident.
+#[cfg(feature = "test-mode")]
+pub trait Sensor: LoadCell + Configurable {}
+#[cfg(feature = "test-mode")]
+impl<T: LoadCell + Configurable> Sensor for T {}
+
+/// What the measurement loop requires of a sensor. See the test-mode variant.
+#[cfg(not(feature = "test-mode"))]
+pub trait Sensor: LoadCell {}
+#[cfg(not(feature = "test-mode"))]
+impl<T: LoadCell> Sensor for T {}
+
 #[cfg(test)]
 mod tests {
     use super::assemble_i24;
