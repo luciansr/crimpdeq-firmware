@@ -67,6 +67,16 @@ impl PacketSink for DataPointChannels {
         self.control.send(DataPoint::from_response(response)).await;
     }
 
+    fn try_send_response(&self, response: Response<'_>) -> bool {
+        // `try_send`, not `send`: this is called from inside the connection
+        // loop, which is what the queue is drained *through*. Waiting here for
+        // room would deadlock rather than back-pressure. A full control queue
+        // means four commands went unanswered, which is pathological.
+        self.control
+            .try_send(DataPoint::from_response(response))
+            .is_err()
+    }
+
     fn try_send_measurement(&self, samples: &[(f32, u32)]) -> bool {
         DataPoint::from_response(Response::WeightMeasurement(samples)).try_send_measurement(self)
     }

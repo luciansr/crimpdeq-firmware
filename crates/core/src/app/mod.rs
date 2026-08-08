@@ -43,6 +43,7 @@
 //! [ports]: crate::platform
 
 pub mod battery;
+pub mod control;
 pub mod indicator;
 pub mod measurement;
 pub mod sleep;
@@ -159,6 +160,13 @@ pub(crate) mod test_doubles {
             self.sent
                 .borrow_mut()
                 .push(Sent::Response(format!("{response:?}")));
+        }
+
+        fn try_send_response(&self, response: Response<'_>) -> bool {
+            self.sent
+                .borrow_mut()
+                .push(Sent::Response(format!("{response:?}")));
+            false
         }
 
         fn try_send_measurement(&self, samples: &[(f32, u32)]) -> bool {

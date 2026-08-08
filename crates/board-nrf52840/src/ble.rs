@@ -9,7 +9,10 @@
 //! DFU flashing is unaffected. `HANDOFF_NRF52840.md` records the two probes
 //! that settled the choice.
 
-use crimpdeq_core::platform::{Clock, StateCell};
+use crimpdeq_core::{
+    app::control::Step as ControlStep,
+    platform::{Clock, Link, StateCell},
+};
 use defmt::{debug, error, info, warn};
 use embassy_futures::select::{Either, select};
 use embassy_nrf::{Peri, bind_interrupts, peripherals, rng::Rng};
@@ -19,12 +22,7 @@ use nrf_sdc::{Mem, Peripherals as SdcPeripherals, SoftdeviceController};
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
-use crate::progressor::{
-    CONTROL_POINT_MAX_PAYLOAD_SIZE,
-    ControlOpCode,
-    DataPoint,
-    DataPointChannels,
-};
+use crate::progressor::{CONTROL_POINT_MAX_PAYLOAD_SIZE, DataPoint, DataPointChannels};
 
 /// One connection at a time. Measurement state, tare and RFD are all global to
 /// the device, so a second client would be sharing them whether it meant to or
@@ -221,12 +219,61 @@ pub fn scan_response_data(out: &mut [u8]) -> usize {
 // Serving clients.
 // ---------------------------------------------------------------------------
 
+/// One live GATT connection, as the application's [`Link`].
+///
+/// Borrows the connection rather than owning it, deliberately.
+/// `GattConnection` disconnects when it is dropped, so moving it in here would
+/// tie the link's lifetime to a type the application holds — and the
+/// application has no reason to know that dropping a value hangs up on a
+/// client. `serve` below owns it for exactly as long as the connection lasts.
+struct NrfLink<'stack, 'server> {
+    conn: &'stack GattConnection<'stack, 'server, DefaultPacketPool>,
+}
+
+impl Link for NrfLink<'_, '_> {
+    async fn next_command(&self, buffer: &mut [u8]) -> Option<usize> {
+        loop {
+            match self.conn.next().await {
+                GattConnectionEvent::Disconnected { reason } => {
+                    info!("Device disconnected: {:?}", defmt::Debug2Format(&reason));
+                    return None;
+                }
+                GattConnectionEvent::Gatt { event } => {
+                    // `with_data` lends the payload for the duration of the
+                    // closure rather than handing out a reference: the bytes live
+                    // in the connection's packet, which is recycled as soon as
+                    // the event is accepted below. Copying out is what lets the
+                    // application see a plain `&[u8]`.
+                    let length = match &event {
+                        GattEvent::Write(write) => write.with_data(|_offset, data| {
+                            let length = data.len().min(buffer.len());
+                            buffer[..length].copy_from_slice(&data[..length]);
+                            Some(length)
+                        }),
+                        _ => None,
+                    };
+                    // Accept before the answer is queued: the ATT response and
+                    // the notification are separate transactions, and holding the
+                    // former until the latter is ready would stall the link.
+                    match event.accept() {
+                        Ok(reply) => reply.send().await,
+                        Err(error) => warn!("GATT reply failed: {:?}", defmt::Debug2Format(&error)),
+                    }
+                    if let Some(length) = length {
+                        return Some(length);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Advertise, accept one client at a time, and serve it until the link ends.
 ///
-/// Generic over the two ports it touches, so the protocol handling below reads
-/// the same on any controller. Everything concrete here — `GattConnection`, the
-/// attribute server, the packet pool — is where `trouble-host`'s type parameters
-/// live, and they stay on this side of the boundary deliberately.
+/// Everything concrete stays here — `GattConnection`, the attribute server, the
+/// packet pool — because that is where `trouble-host`'s type parameters live.
+/// What crosses the boundary is [`Link`], which is bytes.
 ///
 /// Never returns: a device that stopped advertising is indistinguishable from a
 /// dead one, so this loop is the program's steady state.
@@ -298,8 +345,14 @@ where
         // still considers healthy, and from outside that is indistinguishable
         // from the client disconnecting. Naming the arm is what separates "the
         // app went away" from "we hung up on it".
+        //
+        // The `select` is here rather than in the application because which arm
+        // won is a property of this transport, and because a port for the
+        // notification half would have to hand every packet across the boundary
+        // at up to 45 a second to buy no policy at all.
+        let link = NrfLink { conn: &conn };
         match select(
-            gatt_events(&conn, channels, state, clock),
+            crimpdeq_core::app::control::serve(link, state, clock, channels, log_command),
             notifications(server, &conn, channels),
         )
         .await
@@ -328,95 +381,40 @@ where
     }
 }
 
-/// Serve GATT traffic for one connection, until it ends.
+/// Report what a command did.
 ///
-/// TrouBLE delivers writes as awaited events rather than a synchronous callback,
-/// so this is an ordinary async loop — but the protocol handling is unchanged,
-/// including the rule that a command's answer goes on the *control* queue, never
-/// the lossy measurement one.
-async fn gatt_events<S: StateCell, C: Clock>(
-    conn: &GattConnection<'_, '_, DefaultPacketPool>,
-    channels: &'static DataPointChannels,
-    state: S,
-    clock: C,
-) {
-    let reason = loop {
-        match conn.next().await {
-            GattConnectionEvent::Disconnected { reason } => break reason,
-            GattConnectionEvent::Gatt { event } => {
-                if let GattEvent::Write(write) = &event {
-                    // `with_data` lends the payload for the duration of the
-                    // closure rather than handing out a reference: the bytes
-                    // live in the connection's packet, which is recycled as soon
-                    // as the event is accepted below.
-                    write.with_data(|_offset, data| {
-                        handle_control_write(data, channels, &state, &clock)
-                    });
-                }
-                // Accept before the reply is queued: the ATT response and the
-                // notification are separate transactions, and holding the former
-                // until the latter is ready would stall the link.
-                match event.accept() {
-                    Ok(reply) => reply.send().await,
-                    Err(error) => warn!("GATT reply failed: {:?}", defmt::Debug2Format(&error)),
-                }
-            }
-            _ => {}
+/// `crimpdeq-core` has no logger, so it hands each outcome back here. These are
+/// the same lines the handler emitted before it moved: "which opcode arrived" is
+/// how ISSUES.md section 2 was diagnosed, and a rejection that says nothing is
+/// indistinguishable from a command that did nothing.
+fn log_command(step: ControlStep) {
+    match step {
+        ControlStep::Handled(op_code) | ControlStep::Answered(op_code) => {
+            info!(
+                "Control Point Received: {:?}",
+                defmt::Debug2Format(&op_code)
+            );
         }
-    };
-
-    info!("Device disconnected: {:?}", defmt::Debug2Format(&reason));
-    let now = clock.now_ms();
-    state.with_mut(|state| state.stop_measurement(now));
-}
-
-/// Decode one Control Point write and queue whatever it should answer with.
-fn handle_control_write<S: StateCell, C: Clock>(
-    cmd_data: &[u8],
-    channels: &'static DataPointChannels,
-    state: &S,
-    clock: &C,
-) {
-    // Read the clock once, outside the critical section: this is the instant the
-    // write arrived, and every path below stamps activity with the same value.
-    let now = clock.now_ms();
-    let immediate_response = match cmd_data.first().copied() {
-        Some(op_code_byte) => match ControlOpCode::from_byte(op_code_byte) {
-            Some(op_code) => {
-                info!(
-                    "Control Point Received: {:?}",
-                    defmt::Debug2Format(&op_code)
-                );
-                state.with_mut(|device_state| {
-                    if op_code.counts_as_activity() {
-                        device_state.record_activity(now);
-                    }
-                    crate::progressor::process(op_code, cmd_data, now, device_state)
-                })
-            }
-            None => {
-                state.with_mut(|state| state.record_activity(now));
-                warn!("Ignoring unsupported OpCode: {:#x}", op_code_byte);
-                None
-            }
-        },
-        None => {
-            state.with_mut(|state| state.record_activity(now));
-            warn!("Control Point write with empty payload");
-            None
+        ControlStep::AnswerDropped(op_code) => error!(
+            "Control response queue full, answer to {:?} lost",
+            defmt::Debug2Format(&op_code)
+        ),
+        ControlStep::Rejected(reason) => {
+            error!(
+                "Control Point: invalid payload for {:?}",
+                defmt::Debug2Format(&reason)
+            )
         }
-    };
-
-    // The dedicated control queue keeps a command's answer separate from lossy
-    // measurement traffic, so a battery reply cannot be evicted by a backlog.
-    if let Some(response) = immediate_response
-        && channels.control.try_send(response).is_err()
-    {
-        error!("Control response queue full");
+        ControlStep::Unknown(byte) => warn!("Ignoring unsupported OpCode: {:#x}", byte),
+        ControlStep::Empty => warn!("Control Point write with empty payload"),
     }
 }
 
 /// Drain both queues into notifications for as long as the link lives.
+///
+/// Stays here rather than moving into the application: it is four lines with no
+/// policy in them, and a port for it would have to copy every packet across the
+/// boundary at up to 45 notifications a second.
 async fn notifications(
     server: &Server<'_>,
     conn: &GattConnection<'_, '_, DefaultPacketPool>,

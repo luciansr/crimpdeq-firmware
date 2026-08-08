@@ -32,6 +32,18 @@ pub trait PacketSink {
     /// Queue a command response, waiting for room.
     async fn send_response(&self, response: Response<'_>);
 
+    /// Queue a command response without ever waiting.
+    ///
+    /// Returns `true` if the response had to be dropped. Separate from
+    /// [`PacketSink::send_response`] because the two callers differ in a way that
+    /// matters: the measurement loop is free to wait, but the connection loop is
+    /// not — waiting there stalls the transport that the queue is drained
+    /// *through*, so a full queue would deadlock rather than back-pressure.
+    ///
+    /// A full control queue means several commands went unanswered, which is
+    /// pathological rather than routine; the caller reports it.
+    fn try_send_response(&self, response: Response<'_>) -> bool;
+
     /// Queue a batch of measurements without ever waiting.
     ///
     /// Returns `true` if a packet had to be discarded to make room. Callers

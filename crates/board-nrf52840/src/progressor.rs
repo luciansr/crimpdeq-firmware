@@ -11,8 +11,8 @@
 //!
 //! [Tindeq API documentation]: https://tindeq.com/progressor_api/
 
+use crimpdeq_core::progressor::{HEADER_SIZE, Response};
 pub use crimpdeq_core::progressor::{
-    ControlOpCode,
     WEIGHT_MEASUREMENT_SIZE,
     state::{
         CalibrationPoint,
@@ -24,12 +24,7 @@ pub use crimpdeq_core::progressor::{
         SleepState,
     },
 };
-use crimpdeq_core::progressor::{
-    HEADER_SIZE,
-    Response,
-    state::{Outcome, Rejection},
-};
-use defmt::{Format, error};
+use defmt::Format;
 use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
 use embassy_time::Instant;
@@ -144,38 +139,6 @@ pub const DATA_POINT_MAX_PAYLOAD_SIZE: usize = WEIGHT_PAYLOAD_SIZE;
 pub const CONTROL_POINT_MAX_PAYLOAD_SIZE: usize = 10;
 /// Batch of weight measurements sent in a single BLE packet.
 pub type WeightMeasurementBatch = arrayvec::ArrayVec<(f32, u32), SAMPLES_PER_PACKET>;
-
-/// Act on a decoded control-point command, and log what core cannot.
-///
-/// The decision-making itself is [`crimpdeq_core::progressor::state::process`],
-/// which is pure and host-tested. This wrapper turns a response into a
-/// notification-ready [`DataPoint`] and reports a malformed payload — the one
-/// thing worth saying out loud, because a command that is silently ignored
-/// looks to the client exactly like one that did nothing.
-///
-/// `now_ms` comes from the caller rather than from [`now_ms`] here, so a write
-/// that both counts as activity and is dispatched stamps one instant instead of
-/// two readings a few microseconds apart.
-pub fn process(
-    op_code: ControlOpCode,
-    data: &[u8],
-    now_ms: u32,
-    device_state: &mut DeviceState,
-) -> Option<DataPoint> {
-    match crimpdeq_core::progressor::state::process(op_code, data, now_ms, device_state) {
-        Outcome::Handled => None,
-        Outcome::Respond(response) => Some(DataPoint::from_response(response)),
-        Outcome::Rejected(Rejection::CalibrationWeight) => {
-            error!("AddCalibrationPoint: invalid payload");
-            None
-        }
-        #[cfg(feature = "test-mode")]
-        Outcome::Rejected(Rejection::TestCommand) => {
-            error!("Test-mode command: invalid payload");
-            None
-        }
-    }
-}
 
 /// Data point characteristic is where we receive data from the Progressor
 #[derive(Debug, Clone)]

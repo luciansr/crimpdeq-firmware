@@ -23,10 +23,12 @@
 //! [`crate::sensor::LoadCell`] is already used.
 
 mod indicator;
+mod link;
 mod power;
 mod sink;
 
 pub use indicator::{Indicator, NoIndicator};
+pub use link::Link;
 pub use power::{BatterySensor, PowerControl};
 pub use sink::PacketSink;
 
@@ -84,6 +86,10 @@ impl<T: StateCell + ?Sized> StateCell for &T {
 impl<T: PacketSink + ?Sized> PacketSink for &T {
     async fn send_response(&self, response: crate::progressor::Response<'_>) {
         T::send_response(self, response).await
+    }
+
+    fn try_send_response(&self, response: crate::progressor::Response<'_>) -> bool {
+        T::try_send_response(self, response)
     }
 
     fn try_send_measurement(&self, samples: &[(f32, u32)]) -> bool {

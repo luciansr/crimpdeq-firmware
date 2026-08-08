@@ -15,6 +15,14 @@ pub mod state;
 #[cfg(feature = "test-mode")]
 use crate::sensor::waveform::{Waveform, WaveformConfig};
 
+/// Largest Control Point write the protocol defines, in bytes.
+///
+/// The longest command is an opcode plus one `f32`; the rest is headroom for a
+/// client that writes more than it needs to. A write longer than this is
+/// truncated rather than rejected — the opcode is in the first byte, so a
+/// trailing excess cannot change what the command means.
+pub const MAX_CONTROL_POINT_PAYLOAD: usize = 10;
+
 /// Number of bytes in the device ID.
 pub const DEVICE_ID_SIZE: usize = 6;
 /// Size in bytes of one packed weight measurement (`f32` weight + `u32` µs).
