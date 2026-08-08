@@ -319,6 +319,40 @@ fn the_binary_names_no_gpio() {
 }
 
 #[test]
+fn no_board_crate_names_a_driver() {
+    // A board's job is wiring: "there is a device on I2C at D4/D5, and here is a
+    // page to persist its calibration in". I2C, SPI and the HX711's two-wire
+    // clocking are *protocols* — any controller can speak them — so the driver
+    // that speaks one belongs to the application, and is composed in the binary
+    // from the bus the board hands up.
+    //
+    // This is the assertion that keeps the inversion from reverting, and it is
+    // worth having because reverting it is easy and invisible: a board crate
+    // already depends on `crimpdeq-core`, so naming `Nau7802` there compiles.
+    // It stopped compiling only because nothing does it.
+    let forbidden = [
+        Forbidden {
+            name: "Nau7802",
+            why: "a driver is application code; the board exposes the I2C bus",
+        },
+        Forbidden {
+            name: "Ads1220",
+            why: "a driver is application code; the board exposes the SPI bus",
+        },
+    ];
+
+    for board in board_crates() {
+        assert_absent(
+            &board.join("src"),
+            &forbidden,
+            "Expose the bus from `bus.rs` and compose the driver in \
+             `crates/firmware/src/sensor.rs`, which is where the sensor features \
+             are declared in the first place.",
+        );
+    }
+}
+
+#[test]
 fn the_application_names_no_hal() {
     // A HAL here would put an executor back in the middle of the logic, which is
     // the thing this refactor removed. It would also break the host tests, but

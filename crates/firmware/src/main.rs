@@ -7,8 +7,9 @@
 //! - **One task shim per application loop.** `#[embassy_executor::task]` needs
 //!   a concrete type and async trait methods are not object-safe, so every loop
 //!   is monomorphised at exactly one place: here.
-//! - **The build-time choices**: which controller (`type Board`), and which
-//!   bench concessions each policy carries.
+//! - **The build-time choices**: which controller (`type Board`), which
+//!   converter is on its bus ([`sensor`]), and which bench concessions each
+//!   policy carries.
 //!
 //! Everything hardware-specific is [`crimpdeq_board_nrf52840_xiao`]. Everything
 //! hardware-independent is [`crimpdeq_core`]. Neither can reach the other except
@@ -29,12 +30,14 @@ use embassy_time::Delay;
 
 use crate::board::{
     Board,
+    BuildInfo,
     ports::{BoardBattery, BoardClock, BoardIndicator, BoardPower, SharedState},
     progressor::DataPointChannels,
     rates,
-    sensors,
     usb_diag,
 };
+
+mod sensor;
 
 /// Panics are retained across a reset and reported over USB on the next boot.
 ///
@@ -125,10 +128,7 @@ const MEASUREMENT_POLICY: app::measurement::Policy = if cfg!(feature = "test-mod
 // ---------------------------------------------------------------------------
 
 #[embassy_executor::task]
-async fn measurement_task(
-    channels: &'static DataPointChannels,
-    load_cell: sensors::Sensor<'static>,
-) -> ! {
+async fn measurement_task(channels: &'static DataPointChannels, load_cell: sensor::Sensor) -> ! {
     app::Measurement::<_, _, _, _, { rates::SAMPLES_PER_PACKET }>::new(
         load_cell,
         STATE,
@@ -166,7 +166,19 @@ async fn main(spawner: Spawner) -> ! {
     // Bring the controller up. Does not return if the previous boot failed: it
     // parks in the diagnostics console so a board that cannot boot is still
     // flashable without touching it.
-    let parts = Board::init(spawner, env!("DEVICE_VERSION_NUMBER")).await;
+    let parts = Board::init(
+        spawner,
+        BuildInfo {
+            app_version: env!("DEVICE_VERSION_NUMBER"),
+            sensor_name: sensor::SENSOR_NAME,
+        },
+    )
+    .await;
+
+    // The board brought up a bus; which converter answers on it is decided
+    // here. Fallible for the register-based drivers, which talk to the part
+    // before they will hand one back.
+    let load_cell = sensor::build(parts.sensor_bus).await;
 
     // The version is a build variable of *this* crate, so neither the board nor
     // the application can read it with `env!`. Publish it once, alongside the
@@ -176,7 +188,7 @@ async fn main(spawner: Spawner) -> ! {
         state.app_version = env!("DEVICE_VERSION_NUMBER").as_bytes();
     });
 
-    spawner.spawn(measurement_task(parts.channels, parts.load_cell).unwrap());
+    spawner.spawn(measurement_task(parts.channels, load_cell).unwrap());
     spawner.spawn(battery_task(parts.battery, parts.channels).unwrap());
     spawner.spawn(sleep_task().unwrap());
     spawner.spawn(indicator_task(parts.indicator).unwrap());

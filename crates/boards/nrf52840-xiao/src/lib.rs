@@ -27,13 +27,13 @@
 #![no_std]
 
 pub mod ble;
+pub mod bus;
 #[cfg(feature = "sensor-hx711")]
 pub mod hx711;
 pub mod pins;
 pub mod ports;
 pub mod progressor;
 pub mod rates;
-pub mod sensors;
 #[cfg(feature = "status-led")]
 pub mod status_led;
 pub mod storage;
@@ -41,4 +41,4 @@ pub mod usb_diag;
 
 mod init;
 
-pub use init::{Board, Parts};
+pub use init::{Board, BuildInfo, Parts};

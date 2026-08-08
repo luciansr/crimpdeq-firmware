@@ -45,11 +45,48 @@ pub use crimpdeq_core::rates::MAX_SAMPLES_PER_PACKET;
 #[cfg(all(feature = "sensor-hx711", not(feature = "test-mode")))]
 pub const ADC_RATE_HZ: u32 = 80;
 
-#[cfg(all(feature = "sensor-nau7802", not(feature = "test-mode")))]
-pub const ADC_RATE_HZ: u32 = crate::sensors::NAU_CONFIG.rate.samples_per_second();
+// The NAU7802 and ADS1220 rates below are written as plain numbers rather than
+// read off the driver's `Config`, because the driver is no longer this crate's
+// to name — see [`crate::bus`]. The rate *feature* is a build configuration this
+// crate declares, so resolving it here costs nothing; what would be lost is the
+// guarantee that the number and the register value the driver writes agree.
+// That guarantee moved rather than went away: the binary, which owns both, pins
+// them together with a `const` assertion (`crates/firmware/src/sensor.rs`).
 
-#[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
-pub const ADC_RATE_HZ: u32 = crate::sensors::ADS_CONFIG.rate.samples_per_second();
+/// The NAU7802 runs at the rate its `nau-rate-*` feature selects (80 SPS default).
+#[cfg(all(
+    feature = "sensor-nau7802",
+    feature = "nau-rate-320",
+    not(feature = "test-mode")
+))]
+pub const ADC_RATE_HZ: u32 = 320;
+#[cfg(all(
+    feature = "sensor-nau7802",
+    not(feature = "nau-rate-320"),
+    not(feature = "test-mode")
+))]
+pub const ADC_RATE_HZ: u32 = 80;
+
+/// The ADS1220 runs at the rate its `ads-rate-*` feature selects (90 SPS default).
+#[cfg(all(
+    feature = "sensor-ads1220",
+    feature = "ads-rate-1000",
+    not(feature = "test-mode")
+))]
+pub const ADC_RATE_HZ: u32 = 1000;
+#[cfg(all(
+    feature = "sensor-ads1220",
+    feature = "ads-rate-330",
+    not(feature = "ads-rate-1000"),
+    not(feature = "test-mode")
+))]
+pub const ADC_RATE_HZ: u32 = 330;
+#[cfg(all(
+    feature = "sensor-ads1220",
+    not(any(feature = "ads-rate-330", feature = "ads-rate-1000")),
+    not(feature = "test-mode")
+))]
+pub const ADC_RATE_HZ: u32 = 90;
 
 /// The mock impersonates any acquisition rate, so test mode can exercise ratios
 /// no real sensor here reaches.

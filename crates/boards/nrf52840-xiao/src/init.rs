@@ -45,12 +45,12 @@ use trouble_host::prelude::*;
 
 use crate::{
     ble::{BleP, Resources, Server, init_controller},
+    bus,
     diag,
     pins,
     ports::{self, BoardIndicator},
     progressor::DataPointChannels,
     rates,
-    sensors,
     storage,
     usb_diag,
 };
@@ -75,6 +75,25 @@ macro_rules! mk_static {
 /// This controller.
 pub struct Board;
 
+/// What only the binary knows, handed down to be logged and reported.
+///
+/// Both strings are build variables of the binary crate — `env!` reads the
+/// manifest of whoever expands it, and the sensor is chosen by features the
+/// binary declares and forwards — so neither this crate nor `crimpdeq-core` can
+/// resolve them. Passing them in is what lets startup announce the pipeline
+/// without the board knowing which converter is on the other end of its bus.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildInfo {
+    /// The binary's version string, reported by `GetAppVersion`.
+    pub app_version: &'static str,
+    /// Which converter this build talks to, for startup logs.
+    ///
+    /// A mocked build and a real one are otherwise indistinguishable in a
+    /// capture, and mistaking one for the other is how synthetic numbers get
+    /// believed.
+    pub sensor_name: &'static str,
+}
+
 /// What the controller hands the application once it is up.
 ///
 /// The board has been taken apart by this point and each piece goes to the task
@@ -84,8 +103,9 @@ pub struct Parts {
     pub device_name: &'static str,
     /// This device's six-byte Progressor ID.
     pub device_id: [u8; DEVICE_ID_SIZE],
-    /// The selected load-cell driver.
-    pub load_cell: sensors::Sensor<'static>,
+    /// The bus a load cell is attached to, ready for a driver to be composed on
+    /// it. Which driver that is, is the binary's business — see [`crate::bus`].
+    pub sensor_bus: bus::SensorBus,
     /// The battery, as a [`crimpdeq_core::platform::BatterySensor`].
     pub battery: ports::BoardBattery,
     /// The status display, or [`crimpdeq_core::platform::NoIndicator`].
@@ -193,14 +213,12 @@ async fn safe_mode_forever(
 impl Board {
     /// Bring the controller up.
     ///
-    /// `app_version` is the binary's version string, reported by
-    /// `GetAppVersion`. It is a build variable of the binary crate, so neither
-    /// this crate nor `crimpdeq-core` can read it with `env!`.
+    /// [`BuildInfo`] carries the two things only the binary can resolve.
     ///
     /// **Does not return if the previous boot failed.** A panicked or hung boot
     /// parks in the diagnostics console instead, which is what keeps the path
     /// that accepts `dfu` independent of whatever broke.
-    pub async fn init(spawner: Spawner, app_version: &'static str) -> Parts {
+    pub async fn init(spawner: Spawner, build: BuildInfo) -> Parts {
         // Before the HAL, because a spin inside `embassy_nrf::init` — waiting on
         // a crystal that never starts, say — leaves no executor to recover with.
         // The watchdog is the only thing that survives that, and it is what
@@ -381,7 +399,7 @@ impl Board {
             initial_vbus.1
         );
 
-        diag!("boot: crimpdeq {} ({})", device_name, app_version);
+        diag!("boot: crimpdeq {} ({})", device_name, build.app_version);
         diag!(
             "boot: reset reason {}, previous boot reached stage {} ({})",
             usb_diag::reset_reason().describe(),
@@ -390,7 +408,7 @@ impl Board {
         );
         diag!(
             "boot: sensor={} adc={}Hz report={}Hz ratio={} samples/packet={}",
-            sensors::SENSOR_NAME,
+            build.sensor_name,
             rates::ADC_RATE_HZ,
             rates::REPORT_RATE_HZ,
             rates::DECIMATION_RATIO,
@@ -466,43 +484,41 @@ impl Board {
         // calibration code; memory.x reserves it from the application image.
         let flash = storage::FlashStorage::new();
 
-        // Construct the selected load-cell driver. `pins` names the GPIOs;
-        // `sensors` resolves `Sensor` to the concrete driver.
+        // Bring up the bus a load cell is attached to. `pins` names the GPIOs;
+        // `bus` says what protocol they speak. No driver is named here — which
+        // converter answers on this bus is resolved in the binary.
         #[cfg(feature = "sensor-hx711")]
-        let load_cell = {
+        let sensor_bus = {
             use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
-            let clock_pin = Output::new(
-                pins::hx711_clock_pin!(peripherals),
-                Level::Low,
-                OutputDrive::Standard,
-            );
-            let data_pin = Input::new(pins::hx711_data_pin!(peripherals), Pull::None);
-            sensors::Sensor::new(data_pin, clock_pin, embassy_time::Delay, flash)
+            bus::SensorBus {
+                data: Input::new(pins::hx711_data_pin!(peripherals), Pull::None),
+                clock: Output::new(
+                    pins::hx711_clock_pin!(peripherals),
+                    Level::Low,
+                    OutputDrive::Standard,
+                ),
+                delay: embassy_time::Delay,
+                storage: flash,
+            }
         };
         #[cfg(feature = "sensor-nau7802")]
-        let load_cell = {
+        let sensor_bus = {
             let i2c_buffer = mk_static!([u8; 16], [0u8; 16]);
-            let i2c = embassy_nrf::twim::Twim::new(
-                peripherals.TWISPI0,
-                Irqs,
-                pins::i2c_sda!(peripherals),
-                pins::i2c_scl!(peripherals),
-                embassy_nrf::twim::Config::default(),
-                i2c_buffer,
-            );
-            sensors::Sensor::new(
-                i2c,
-                embassy_time::Delay,
-                crimpdeq_core::sensor::nau7802::DEFAULT_ADDRESS,
-                sensors::NAU_CONFIG,
-                flash,
-                storage::FlashStorage::SECTOR_SIZE,
-            )
-            .await
-            .expect("NAU7802 initialization failed")
+            bus::SensorBus {
+                i2c: embassy_nrf::twim::Twim::new(
+                    peripherals.TWISPI0,
+                    Irqs,
+                    pins::i2c_sda!(peripherals),
+                    pins::i2c_scl!(peripherals),
+                    embassy_nrf::twim::Config::default(),
+                    i2c_buffer,
+                ),
+                delay: embassy_time::Delay,
+                storage: flash,
+            }
         };
         #[cfg(feature = "sensor-ads1220")]
-        let load_cell = {
+        let sensor_bus = {
             use embassy_nrf::{
                 gpio::{Input, Level, Output, OutputDrive, Pull},
                 spim::{Config as SpiConfig, Frequency, MODE_1, Spim},
@@ -524,26 +540,21 @@ impl Board {
                 Level::High,
                 OutputDrive::Standard,
             );
-            let spi_device = ExclusiveDevice::new(spi_bus, cs, embassy_time::Delay).unwrap();
-            let drdy = Input::new(pins::ads_drdy!(peripherals), Pull::Up);
-            sensors::Sensor::new(
-                spi_device,
-                drdy,
-                embassy_time::Delay,
-                sensors::ADS_CONFIG,
-                flash,
-                storage::FlashStorage::SECTOR_SIZE,
-            )
-            .await
-            .expect("ADS1220 initialization failed")
+            bus::SensorBus {
+                spi: ExclusiveDevice::new(spi_bus, cs, embassy_time::Delay)
+                    .expect("SPI chip-select"),
+                drdy: Input::new(pins::ads_drdy!(peripherals), Pull::Up),
+                delay: embassy_time::Delay,
+                storage: flash,
+            }
         };
+        // No bus: a synthetic cell needs a clock where a real one has a ready
+        // signal, and that clock is this controller's.
         #[cfg(feature = "test-mode")]
-        let load_cell = sensors::Sensor::new(crimpdeq_core::sensor::mock::MockLoadCell::new(
-            sensors::STARTUP_WAVEFORM,
-            rates::ADC_RATE_HZ,
-            flash,
-            storage::FlashStorage::SECTOR_SIZE,
-        ));
+        let sensor_bus = bus::SensorBus {
+            pacer: bus::TimerPacer::at_rate(rates::ADC_RATE_HZ),
+            storage: flash,
+        };
 
         // Announce the pipeline once, loudly. The test-mode banner is logged at
         // error level on purpose: it is the highest-visibility level defmt has,
@@ -626,7 +637,7 @@ impl Board {
         Parts {
             device_name,
             device_id,
-            load_cell,
+            sensor_bus,
             battery,
             indicator,
             channels,

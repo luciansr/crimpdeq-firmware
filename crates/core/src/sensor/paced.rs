@@ -222,6 +222,23 @@ impl<L: LoadCell, P: Pacer> LoadCell for Paced<L, P> {
     }
 }
 
+/// Pacing changes when samples are produced, not what they are made of, so a
+/// paced cell is reconfigured exactly like the cell inside it.
+///
+/// Without this the wrapper would satisfy [`LoadCell`] but not
+/// [`Sensor`](super::Sensor), and a test-mode build would need a bespoke
+/// newtype on the board just to forward two methods — which is what it used to
+/// have.
+impl<L: super::Configurable, P> super::Configurable for Paced<L, P> {
+    fn config(&self) -> &super::waveform::WaveformConfig {
+        self.inner.config()
+    }
+
+    fn set_config(&mut self, config: super::waveform::WaveformConfig) {
+        self.inner.set_config(config)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::{
