@@ -28,8 +28,6 @@
 
 pub mod ble;
 pub mod bus;
-#[cfg(feature = "sensor-hx711")]
-pub mod hx711;
 pub mod pins;
 pub mod ports;
 pub mod progressor;

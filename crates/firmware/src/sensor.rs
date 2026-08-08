@@ -45,14 +45,23 @@ pub const SENSOR_NAME: &str = "ADS1220";
 
 #[cfg(all(feature = "sensor-hx711", not(feature = "test-mode")))]
 mod hx711 {
+    use crimpdeq_core::sensor::hx711::Hx711;
+
     use super::{bus, rates};
 
     /// The driver, resolved over this board's two GPIOs.
-    pub type Sensor = crate::board::hx711::Hx711<'static>;
+    pub type Sensor = Hx711<bus::DataPin, bus::ClockPin, bus::Delay, bus::Storage>;
 
     /// Compose the driver onto the bus the board brought up.
     pub async fn build(bus: bus::SensorBus) -> Sensor {
-        Sensor::new(bus.data, bus.clock, bus.delay, bus.storage)
+        Hx711::new(
+            bus.data,
+            bus.clock,
+            bus.delay,
+            bus.storage,
+            super::bus::SECTOR_SIZE,
+        )
+        .expect("HX711 initialization failed")
     }
 
     /// The HX711 is free-running at its nominal 80 SPS and has no rate register,

@@ -23,12 +23,24 @@ test-mode = ["dep:libm"]
 # nothing calls `DeviceStatus::color`, and the linker drops it.
 
 [dependencies]
-embedded-hal = "1.0.0"
+# A portable abstraction, not a HAL: it names no peripheral and no chip, and
+# every target this firmware runs on supplies an implementation (Nordic's MPSL
+# crate, Espressif's HAL, and — for these tests — this crate's own `std`
+# feature, enabled below). The bit-banged HX711 needs it because a 24-pulse
+# sequence with no framing cannot be preempted mid-way — an interrupt taken
+# between two pulses stretches one, and the reading it produces is silently
+# wrong rather than absent. See `sensor/hx711.rs`.
+critical-section   = "1.2.0"
+embedded-hal       = "1.0.0"
 embedded-hal-async = "1.0.0"
-embedded-storage = "0.3.1"
-libm = { version = "0.2.11", optional = true }
+embedded-storage   = "0.3.1"
+libm               = { version = "0.2.11", optional = true }
 
 [dev-dependencies]
+# `std` supplies the critical-section implementation the host tests link
+# against. Scoped to dev-dependencies so a firmware build never sees it — an
+# image may contain exactly one implementation, and there it is the radio's.
+critical-section  = { version = "1.2.0", features = ["std"] }
 embedded-hal-mock = { version = "0.11.1", default-features = false, features = [
     "eh1",
     "embedded-hal-async",

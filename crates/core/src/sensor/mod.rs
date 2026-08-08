@@ -1,12 +1,15 @@
 //! Load-cell drivers behind a common async trait.
 //!
 //! The firmware drives whichever sensor is selected through [`LoadCell`], so the
-//! measurement loop is written once and is agnostic to the concrete ADC. Drivers
-//! that are register-based over a generic bus (I2C/SPI) live here and are
-//! mock-bus tested on the host; the bit-banged HX711 stays a firmware-native
-//! driver but implements the same trait.
+//! measurement loop is written once and is agnostic to the concrete ADC.
+//!
+//! Every driver lives here, and every one of them is host-tested against a mock
+//! bus or mock pins. I2C, SPI and the HX711's two-wire clocking are *protocols*;
+//! a board supplies the bus and this crate supplies whatever speaks it, which is
+//! why none of these files names a chip vendor's HAL.
 
 pub mod ads1220;
+pub mod hx711;
 #[cfg(feature = "test-mode")]
 pub mod mock;
 pub mod nau7802;

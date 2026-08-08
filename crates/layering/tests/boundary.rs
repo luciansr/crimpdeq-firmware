@@ -339,6 +339,10 @@ fn no_board_crate_names_a_driver() {
             name: "Ads1220",
             why: "a driver is application code; the board exposes the SPI bus",
         },
+        Forbidden {
+            name: "Hx711",
+            why: "a driver is application code; the board exposes the two GPIOs",
+        },
     ];
 
     for board in board_crates() {
@@ -374,10 +378,21 @@ fn the_application_names_no_hal() {
             name: "embassy_executor",
             why: "the loops are plain `async fn`; the binary spawns them",
         },
-        Forbidden {
-            name: "critical_section",
-            why: "sharing state is the `StateCell` port",
-        },
+        // `critical_section` was on this list and has been deliberately taken
+        // off. The rule it enforced — "sharing state is the `StateCell` port" —
+        // is still right for *state*, and `StateCell` is still how the device
+        // state is shared. But the list is supposed to name things that would
+        // put hardware back in the middle of the logic, and `critical-section`
+        // is not one: it names no peripheral, no chip and no HAL, it is an
+        // interface with implementations for nRF, ESP32 and (for these tests)
+        // the host, and this crate still compiles and runs on a laptop with it.
+        //
+        // What needed it was the bit-banged HX711 (`sensor/hx711.rs`): 24 clock
+        // pulses with no framing, where an interrupt taken between two of them
+        // stretches one and the reading comes back silently wrong rather than
+        // absent. The alternative was leaving the only driver with no host
+        // coverage stranded in a board crate — a worse trade for a rule that was
+        // over-broad in the first place.
         Forbidden {
             name: "defmt",
             why: "the application returns outcomes; the board logs them",
@@ -410,12 +425,21 @@ fn the_application_declares_no_hardware_dependency() {
         .nth(1)
         .expect("core has a [dependencies] section");
 
+    // `critical-section` is deliberately absent from this list, for the reason
+    // recorded in `the_application_names_no_hal`: it is a portable interface
+    // with a host implementation, not a hardware dependency, and this crate
+    // still builds and tests on a laptop with it declared.
+    //
+    // Unlike the source guards, this one does *not* strip comments — a manifest
+    // is short enough to read, and a TOML comment naming a crate is close
+    // enough to declaring it to be worth flagging. It does mean prose in
+    // `core/Cargo.toml` explaining *why* something is absent has to avoid
+    // spelling the name, which has caught a comment once already.
     for forbidden in [
         "crimpdeq-board",
         "embassy",
         "trouble-host",
         "defmt",
-        "critical-section",
         "nrf-",
         "cortex-m",
     ] {
