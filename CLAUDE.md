@@ -22,17 +22,19 @@ root "just works" with no flags:
 
 ```
 crates/core                    crimpdeq-core        no HAL, host-tested
-  ├─ sensor/ progressor/ resample/ rfd/ calibration/ status/ battery/ rates/
+  ├─ sensor/                   EVERY driver: hx711, nau7802, ads1220, mock
+  ├─ progressor/ resample/ rfd/ calibration/ status/ battery/ rates/
   ├─ platform/                 the PORTS a board implements
   └─ app/                      the policy loops, generic over those ports
                                     ▲
 crates/boards/nrf52840-xiao    crimpdeq-board-nrf52840-xiao
 crates/boards/esp32c3-xiao     (expected next)     one crate per board
-  pins, sensors, ble, storage, status_led, usb_diag, hx711,
+  pins, bus, ble, storage, status_led, ws2812, usb_diag, memory.x,
   bind_interrupts!, NVIC priorities, FICR, and Board::init
                                     ▲
-crates/firmware                crimpdeq (bin)       ~200 lines
-  panic/HardFault/DefaultHandler, one task shim per loop, the policy consts
+crates/firmware                crimpdeq (bin)       ~230 lines
+  panic/HardFault/DefaultHandler, one task shim per loop, the policy consts,
+  and sensor.rs: which driver is on the board's bus
                                     │
 crates/layering                architecture tests   asserts the two arrows above
 ```
@@ -44,13 +46,28 @@ crates/layering                architecture tests   asserts the two arrows above
   holds the loops written against them.
 - **`crates/boards/nrf52840-xiao`** (`package = crimpdeq-board-nrf52840-xiao`) — the Seeed Studio
   XIAO nRF52840 controller. Owns `embassy-nrf`, Nordic MPSL/SDC, `trouble-host` and
-  every peripheral. Also carries the three bench probe binaries, which drive
-  peripherals directly by design.
+  every peripheral. Also carries `memory.x` and the three bench probe binaries,
+  which drive peripherals directly by design.
+
+  **It exposes buses, not drivers.** `bus.rs` hands up a `SensorBus` — an I2C
+  master, or an SPI device plus a data-ready pin, or two GPIOs — along with the
+  flash page a calibration is persisted to. Which converter answers on that bus
+  is the binary's business, because I2C, SPI and the HX711's two-wire clocking
+  are *protocols* any controller can speak, while "a device is on I2C at D4/D5"
+  is wiring. `crates/layering`'s `no_board_crate_names_a_driver` enforces it.
 - **`crates/firmware`** — the firmware binary (`package = crimpdeq`). `no_std`/`no_main`,
   built for `thumbv7em-none-eabihf`. It names **no peripheral at all**: panic handlers,
   task shims, `type Board`, and the build-time policy choices. Its own
   `crates/firmware/.cargo/config.toml` sets the chip target, linker flags and the
   `probe-rs` runner, so building and flashing are natural from that directory.
+
+  `sensor.rs` composes the selected driver onto the board's bus and owns the
+  register `CONFIG`, `SENSOR_NAME`, and the concrete `type Sensor` the task shim
+  needs — the alias has to stay concrete somewhere, because
+  `#[embassy_executor::task]` needs a concrete type, async trait methods are not
+  object-safe, and there is no allocator. It still names no peripheral: the bus
+  types come from `board::bus`, which is what lets the alias be spelled without
+  the binary knowing that "I2C on this controller" means `Twim`.
 - **`crates/hil`** (`package = crimpdeq-hil`) — the hardware-in-the-loop harness and
   the `crimpdeq` BLE client. Host-side `std`, needs a board attached, so its hardware
   tests are `#[ignore]`d and it is **not** a default workspace member: bare
@@ -182,7 +199,7 @@ Three layers of test, and each catches what the others cannot:
 | ----- | ------- | ------- |
 | Host unit tests | `cargo test` | Logic: the device state machine, every application loop, resampling arithmetic, pacing schedule, waveform shapes, protocol codec, calibration |
 | Compile-time guards | CI `rate-guards` job | Configurations that must not build (a fractional rate ratio) |
-| Layering | `cargo test -p crimpdeq-layering` | Hardware code leaking back into the binary, or a HAL into `crimpdeq-core` |
+| Layering | `cargo test -p crimpdeq-layering` | Hardware code leaking back into the binary, a HAL or a *board's name* into `crimpdeq-core`, or a board crate naming a driver |
 | Hardware-in-the-loop | `cargo test -p crimpdeq-hil -- --ignored` | Anything needing a real executor, radio and clock |
 
 The third layer is not optional insurance. The mock load cell once returned samples
@@ -215,9 +232,10 @@ cargo build --release
 ## Sensors
 
 The load-cell ADC is selected at compile time by a mutually-exclusive `sensor-*` feature; the
-default is the bit-banged HX711 (upstream behavior). `crates/boards/nrf52840-xiao/src/sensors.rs` resolves
-the concrete driver and the BLE packet size; register-based drivers live in
-`crates/core::sensor` (host-tested with a mock bus).
+default is the bit-banged HX711 (upstream behavior). **Every driver lives in
+`crates/core::sensor`** and is host-tested against a mock bus or mock pins;
+`crates/boards/nrf52840-xiao/src/bus.rs` brings up the bus they sit on and
+`crates/firmware/src/sensor.rs` composes the one this build selected.
 
 The `LoadCell` trait carries two lifecycle points beyond the obvious `read_raw`.
 `read_raw` must **block until the converter has a conversion**, because that is
@@ -484,6 +502,30 @@ The default-enabled `status-led` feature drives both indicators: PWM0/EasyDMA se
 PWM1 drives the XIAO's built-in active-low channels (red P0.26, green P0.30,
 blue P0.06). See [`docs/hardware/status-led.md`](docs/hardware/status-led.md).
 
+**The wire format is `crates/boards/nrf52840-xiao/src/ws2812.rs`**, shared with
+the bench diagnostic so both drive the same encoder. Every sequence word carries
+the nRF PWM **polarity bit**, and a block of `const` assertions enforces that:
+without it the waveform is inverted, the 80 µs latch window is held *high*, the
+part never decodes a frame, and nothing anywhere reports an error because every
+value is still legal. That is exactly what shipped until it was found — see
+[`ISSUES.md`](ISSUES.md) §6, which is worth reading before touching either LED,
+because the same one bit had the onboard channels showing complementary colours
+and the two symptoms look nothing alike.
+
+**Check an LED with `led-self-test`, not with the firmware.** It drives both
+indicators directly, needs no BLE, no sensor and no console, and returns itself
+to the bootloader when done:
+
+```bash
+cargo run -p crimpdeq-hil --bin flash -- --bin led-self-test
+```
+
+Three passes of: onboard RGB (red/green/blue/white, no wiring needed), a dark
+gap, then the external LED through the same PWM0/EasyDMA path the firmware uses.
+Its module docs carry the diagnosis order for the external LED — wiring and
+power, then channel order, then bit timing, then the latch gap — each written so
+it rules out the next.
+
 | State | Colour |
 | ----- | ------ |
 | Booting | white, fast blink |
@@ -578,14 +620,22 @@ Delivered as a stack of small branches off `main`, **restructure first**:
 
 Each sensor is selected at compile time by a mutually-exclusive `sensor-*` feature. The
 default build is XIAO nRF52840 + HX711 + both status LEDs.
-The bit-banged HX711 stays a board-native driver (its microsecond timing, critical
-sections and readiness timeout are device-specific); only its calibration lives in core.
+
+7. **`refactor/controller-layers`, continued** — finish the abstraction. The
+   board stops naming *drivers* and exposes buses; the binary composes them. The
+   HX711 joins its siblings in `crimpdeq-core`, generic over `embedded-hal`
+   pins — an earlier version of this guide said it would stay board-native
+   because its microsecond timing and critical sections were device-specific.
+   That was wrong: `critical-section` is a portable interface, two GPIOs are two
+   GPIOs, and leaving it out meant the *default* sensor was the only one with no
+   host coverage. Host tests 288 -> 314.
 
 ## Current state, open defects and open questions
 
 Branch `refactor/controller-layers` carries the controller/application split and is
-**committed** (not pushed). Host tests: **288** in `crates/core`; all eight firmware
-configurations build and are clippy clean at `-D warnings`.
+**committed** (not pushed). Host tests: **314** in `crates/core` plus **9** in
+`crates/layering`; all fifteen firmware configurations build and are clippy clean
+at `-D warnings`, and both bench binaries build (they did not, until now).
 
 The refactor landed in six steps, each committed on its own and each gated on
 hardware at 25/25 with **no HIL test edited** — which is what makes "behaviour
@@ -633,6 +683,14 @@ raised upstream on its own with its capture or failing test attached. Currently:
    pacer, and no production build could reach it.
 4. **The idle timeout runs while connected** — *behavioural*, and no longer
    reachable in a test-mode build (see below).
+5. **`decimate-25` sheds ~15% of its packets** — *confirmed, not root-caused*.
+   The resampler is exonerated; the device's own queue overruns at 20 packets/s
+   while `fast` sustains ~45. Found by running the last unrun configuration.
+6. **Both status LEDs had inverted PWM polarity** — **fixed**. One bit in every
+   sequence word, legal either way, so nothing errored: the external LED's data
+   line sat high and never latched, and the onboard channels showed
+   complementary colours. Kept in the file because the two symptoms look nothing
+   alike and because the diagnostic that should have caught it could not compile.
 
 Keep that file honest: it distinguishes confirmed from hypothesised, and says
 where a cause is not yet established rather than guessing.
@@ -752,18 +810,32 @@ Still unverifiable here, and worth saying plainly rather than assuming:
   inferred — the published API names the response code but not its contents.
 - **Absolute force accuracy.** The load cell is mocked by design; the resample
   chain and protocol are what these tests cover.
-- **The status LED**, on a board with none wired.
+- **The HX711 conversion path.** The driver moved into `crimpdeq-core` and has
+  ~23 host tests against mock pins, and the `sensor-hx711` image boots,
+  initialises and advertises on hardware. But the bench board runs test mode
+  with a mocked cell, so a green HIL run does not exercise this driver at all.
+  The polled readiness wait, the gain pulses and the 24-bit read against a real
+  part need an HX711 wired to D2/D3.
+
+**Now verified, and it was not working:** both status LEDs. See ISSUES.md §6 —
+every PWM sequence word had the polarity bit clear, so the external WS2812's
+data line sat high and never latched, and the onboard RGB drove every channel
+to its complement. The external LED now cycles correctly under `led-self-test`
+and the onboard channels light the colour they are asked for.
 
 ### Deferred, and why — pick these up next
 
 These are *unrun checks and one open question*, not known failures. None is
 blocking, and none should be written up as passing until someone runs it.
 
-- **`decimate-25` (1000 → 40).** The last unrun configuration, and the one with
-  the largest ratio — 25 input samples averaged per reported sample is where an
-  accumulator overflow or a rounding bias would show first. Everything else in
-  the matrix is green:
-  `cargo run -p crimpdeq-hil --bin sweep -- decimate-25`
+- **`decimate-25` (1000 → 40) has now been run, and it fails 2 of 25** — see
+  [`ISSUES.md`](ISSUES.md) §5. The resampler is *not* the problem, which is what
+  this configuration existed to test: 40.00 Hz exactly, 25000 µs spacing, zero
+  jitter, and a first timestamp of 12500 µs, which is the contract exactly. What
+  fails is delivery — the device produces 20 packets/s and sheds ~15% of them,
+  and its own counter says the queue filled faster than it drained. Not
+  root-caused: the obvious per-connection-event explanation does not survive
+  `fast` sustaining ~45 notifications/s at 25 of 25.
 - **Test mode refusing the idle deep sleep.** Circumstantially confirmed — a
   test-mode board sat over twenty minutes idle on USB where the old build
   stranded itself twice in one session — but the `TEST MODE: idle for … staying

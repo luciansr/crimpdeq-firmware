@@ -68,6 +68,12 @@ usb-diag = []
 # point of a bring-up tool, and exactly what the application must not do.
 #
 #
+# Each also selects `sensor-hx711`. Not because a bench binary uses a load cell
+# — none of them does — but because a binary in this crate links the library
+# half, and the library requires exactly one sensor selection or `bus.rs` stops
+# the build. Picking the default here is what lets a bench build be spelled
+# `--features board-xiao-nrf52840,led-self-test` and nothing else.
+#
 # Each also selects the executor's architecture. The library half of this crate
 # never does — the firmware binary above it owns that choice, and a library that
 # picked one would force it on every consumer. A bench binary *is* the top of
@@ -78,6 +84,7 @@ usb-diag = []
 # Standalone direct-GPIO onboard RGB cycle plus a WS2812 frame on D6, used for
 # bench diagnosis of both indicators.
 led-self-test = [
+    "sensor-hx711",
     "dep:cortex-m-rt",
     "dep:defmt-rtt",
     "embassy-executor/executor-thread",
@@ -86,6 +93,7 @@ led-self-test = [
 # Minimal TrouBLE advertising probe. The stack itself is no longer optional — it
 # is how the firmware does BLE — so this feature only selects the binary.
 trouble-probe = [
+    "sensor-hx711",
     "dep:cortex-m-rt",
     "dep:defmt-rtt",
     "embassy-executor/executor-thread",
@@ -97,6 +105,7 @@ trouble-probe = [
 # `nrf-mpsl` both provide the `critical-section` implementation, and only one
 # may be linked per image.
 sd-probe = [
+    "sensor-hx711",
     "dep:nrf-softdevice",
     "dep:cortex-m-rt",
     "dep:defmt-rtt",

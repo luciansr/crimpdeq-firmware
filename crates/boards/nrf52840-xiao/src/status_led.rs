@@ -120,16 +120,24 @@ impl<'d> StatusLed<'d> {
     }
 
     fn write_onboard(&mut self, colour: Rgb) {
-        // The XIAO's built-in LED channels are active-low, while SimplePwm's
-        // duty value is the high portion of the waveform. `DutyCycle::normal`
-        // is the plain 15-bit value the driver used to take directly, so the
-        // waveform is unchanged — only the type is.
-        self.onboard
-            .set_duty(0, DutyCycle::normal(u8::MAX as u16 - colour.r as u16));
-        self.onboard
-            .set_duty(1, DutyCycle::normal(u8::MAX as u16 - colour.g as u16));
-        self.onboard
-            .set_duty(2, DutyCycle::normal(u8::MAX as u16 - colour.b as u16));
+        // The XIAO's built-in LED channels are active-low, so a channel is lit
+        // for the part of the period its pin is *low*.
+        //
+        // `DutyCycle::normal(v)` is high while the counter is at or **above**
+        // `v`, so it is low for exactly `v` of the period's 255 ticks — which
+        // makes the value the brightness directly, with the active-low
+        // inversion already accounted for.
+        //
+        // This used to pre-invert (`255 - colour`) and then hand that to
+        // `normal`, which inverts again: full red drove the red channel *off*
+        // and black drove all three fully on. Same root cause as the external
+        // LED — `normal` is named for the counter, not for the waveform — but
+        // it presented differently, as complementary colours rather than as no
+        // colours, so it read as a colour-model problem rather than a polarity
+        // one. See `ws2812::INVERTED`.
+        self.onboard.set_duty(0, DutyCycle::normal(colour.r as u16));
+        self.onboard.set_duty(1, DutyCycle::normal(colour.g as u16));
+        self.onboard.set_duty(2, DutyCycle::normal(colour.b as u16));
     }
 
     /// Encode one LED in its GRB, most-significant-bit-first wire order.

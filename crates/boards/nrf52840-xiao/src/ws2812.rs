@@ -30,12 +30,34 @@
 use crimpdeq_core::status::Rgb;
 use embassy_nrf::pwm::{Config, Prescaler, SequenceLoad};
 
+/// Marks a sequence word as *inverted* polarity, which is the one that means
+/// "high while the counter is **below** this value".
+///
+/// This bit is the whole reason the external LED never worked. nRF PWM puts the
+/// polarity in the sample's most significant bit, and embassy names the two
+/// cases from the counter's point of view rather than the waveform's:
+///
+/// - `normal` (bit clear) — high while the counter is **at or above** the value
+/// - `inverted` (bit set) — high while the counter is **below** the value
+///
+/// The frame words were written as bare tick counts, so every one of them was
+/// `normal`: a "375 ns high pulse" was actually 375 ns *low* followed by 875 ns
+/// *high*, and the 64-period reset — value `0`, therefore at-or-above always —
+/// held the line **high** for the entire 80 us latch window instead of low.
+///
+/// The result is a data line that is high most of the time and never presents a
+/// valid reset, so the part never latches and sits in whatever state it powered
+/// up in. On the bench that was a steady white LED that ignored every frame,
+/// which reads exactly like a wiring fault and is why this went unnoticed: the
+/// symptom points at the one part of the system the firmware cannot see.
+const INVERTED: u16 = 0x8000;
+
 /// Bit period at 800 kHz, in 16 MHz PWM ticks.
 pub const BIT_TICKS: u16 = 20;
 /// Logic-zero high time: 6 / 16 MHz = 375 ns.
-pub const ZERO_HIGH_TICKS: u16 = 6;
+pub const ZERO_HIGH_TICKS: u16 = INVERTED | 6;
 /// Logic-one high time: 13 / 16 MHz = 812.5 ns.
-pub const ONE_HIGH_TICKS: u16 = 13;
+pub const ONE_HIGH_TICKS: u16 = INVERTED | 13;
 /// Low periods after the data, providing an 80 us latch/reset interval.
 pub const RESET_PERIODS: usize = 64;
 /// Bits per LED: eight each of green, red and blue.
@@ -45,7 +67,25 @@ pub const FRAME_LEN: usize = DATA_BITS + RESET_PERIODS;
 
 /// A zero-width high pulse holds the line low for a complete PWM period and
 /// leaves it low when PWM stops.
-pub const RESET_WORD: u16 = 0;
+///
+/// Inverted polarity with a value of zero means "high while the counter is
+/// below 0" — never — so the line is low for the whole period. Written as a
+/// bare `0` this was the exact opposite, and held the line high through the
+/// entire latch window.
+pub const RESET_WORD: u16 = INVERTED;
+
+// The polarity bit must be set on every word the sequencer sees. Without it the
+// waveform is inverted, the latch window is high, and the part never decodes a
+// frame — with no error anywhere, because every value is still legal.
+const _: () = assert!(ZERO_HIGH_TICKS & INVERTED != 0);
+const _: () = assert!(ONE_HIGH_TICKS & INVERTED != 0);
+const _: () = assert!(RESET_WORD & INVERTED != 0);
+// And the tick counts underneath it must still be the datasheet's.
+const _: () = assert!(ZERO_HIGH_TICKS & !INVERTED == 6);
+const _: () = assert!(ONE_HIGH_TICKS & !INVERTED == 13);
+const _: () = assert!(RESET_WORD & !INVERTED == 0);
+const _: () = assert!(ZERO_HIGH_TICKS & !INVERTED < BIT_TICKS);
+const _: () = assert!(ONE_HIGH_TICKS & !INVERTED < BIT_TICKS);
 
 /// Microseconds to hold the RAM buffer borrowed while EasyDMA consumes it.
 ///

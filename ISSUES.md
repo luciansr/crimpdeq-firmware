@@ -293,3 +293,62 @@ CRIMPDEQ_HIL_NO_FLASH=1 CRIMPDEQ_HIL_CONFIG=decimate-25 \
 
 Every other configuration — `default`, `decimate-2`, `decimate-4`, native 320,
 and `fast` — is 25 of 25.
+
+---
+
+## 6. Both status LEDs had inverted PWM polarity — *fixed, root cause below*
+
+The external WS2812 on D6 had never been seen working, and CLAUDE.md carried it
+for months as "unverified — on a board with none wired". With one actually
+wired it lit **steady white and ignored every frame**, which reads exactly like
+a wiring fault. It was not: the firmware had never been able to drive it.
+
+nRF PWM puts the waveform polarity in the **most significant bit** of each
+sequence sample, and `embassy_nrf::pwm::DutyCycle` names the two cases from the
+*counter's* point of view rather than the waveform's:
+
+- `normal` (bit clear) — high while the counter is **at or above** the value
+- `inverted` (bit set) — high while the counter is **below** the value
+
+Every frame word was written as a bare tick count, so every one of them was
+`normal`. The consequences:
+
+| Word | Intended | Actual |
+| ---- | -------- | ------ |
+| `ZERO_HIGH_TICKS = 6` | 375 ns high, 875 ns low | 375 ns **low**, 875 ns **high** |
+| `ONE_HIGH_TICKS = 13` | 812 ns high, 437 ns low | 812 ns **low**, 437 ns **high** |
+| `RESET_WORD = 0` | line low for 80 us (latch) | line **high** for 80 us |
+
+So the data line sat high most of the time and never presented a valid reset.
+The part never latched a frame and stayed in its power-on state — which on this
+LED is white. Setting the polarity bit on all three words fixes it; the external
+LED now cycles red/green/blue/white correctly under `led-self-test`.
+
+**The same convention had the onboard RGB backwards too**, and this is the part
+worth remembering, because it presented completely differently. `write_onboard`
+pre-inverted for the active-low channels (`255 - colour`) and then passed that
+to `normal`, which inverts again. Net effect: full red drove the red channel
+*off*, and black drove all three channels fully on. Nobody caught it because
+"the colours are wrong" reads as a colour-model problem, and the colour model in
+`crimpdeq_core::status` is heavily unit-tested — so the tested component was
+innocent and the untested one three layers down was at fault. The fix is to drop
+the pre-inversion: `normal(v)` is low for exactly `v` of 255 ticks, which is
+already the active-low brightness.
+
+**Why neither showed up in any test.** Both are one bit in a value that stays
+legal either way, so nothing errors, nothing warns, and every host test passes —
+the colour model is host-tested, but what the PWM peripheral does with a
+`DutyCycle` is not reachable from a laptop. The HIL suite is 25 of 25 with the
+LED completely broken, because no test looks at it. And the one diagnostic that
+existed, `led-self-test`, **drove only the onboard LED and could not even
+compile** (no `embassy-executor` architecture selected, and `memory.x` lived in
+the binary crate so nothing in the board crate could link).
+
+**How to avoid repeating it.** The guard added here is
+`crates/boards/nrf52840-xiao/src/ws2812.rs`'s block of `const` assertions: the
+polarity bit must be set on every word, and the tick counts underneath it must
+still be the datasheet's. That is not a substitute for looking at the LED, which
+is why `led-self-test` now drives both indicators and its module docs carry the
+diagnosis order. The general lesson is the one this repo keeps relearning: when
+a symptom points at hardware you cannot see, check that the diagnostic aimed at
+that hardware actually runs before believing what it implies.

@@ -41,9 +41,19 @@ const SOFTDEVICE_REQ: &str = "0x0123";
 /// bootloader image, so neither can be overwritten.
 const DEFAULT_FEATURES: &str = "board-xiao-nrf52840,test-mode,status-led,usb-diag";
 
+/// The application binary's package.
+const APP_PACKAGE: &str = "crimpdeq";
+/// The controller's package, which is where the bench binaries live — they
+/// drive peripherals directly, which is the whole point of a bring-up tool and
+/// exactly what the application must not do.
+const BOARD_PACKAGE: &str = "crimpdeq-board-nrf52840-xiao";
+
 struct Options {
     /// Seconds to wait for the bootloader to appear before giving up.
     wait_seconds: u64,
+    /// Cargo package owning `binary`. The bench binaries are not in the
+    /// application's package, and `--bin` alone cannot reach across.
+    package: String,
     binary: String,
     features: String,
     monitor: bool,
@@ -54,7 +64,8 @@ struct Options {
 fn main() -> ExitCode {
     let mut options = Options {
         wait_seconds: 0,
-        binary: "crimpdeq".to_string(),
+        package: APP_PACKAGE.to_string(),
+        binary: APP_PACKAGE.to_string(),
         features: DEFAULT_FEATURES.to_string(),
         monitor: true,
         monitor_seconds: 25,
@@ -84,19 +95,22 @@ fn main() -> ExitCode {
                 // not. It costs nothing to try, because it comes back on its
                 // own.
                 if value == "led-self-test" {
-                    options.features = "board-xiao-nrf52840,led-self-test".to_string();
+                    options.package = BOARD_PACKAGE.to_string();
+                    options.features = "board-xiao-nrf52840,led-self-test,status-led".to_string();
                     options.monitor = false;
                 }
                 // The S140 control experiment. Like the LED self-test it hands
                 // the board back on its own, so it can be run as often as
                 // needed without touching the reset button.
                 if value == "sd-probe" {
+                    options.package = BOARD_PACKAGE.to_string();
                     options.features = "board-xiao-nrf52840,sd-probe".to_string();
                     options.monitor = false;
                 }
                 // BLE without the factory SoftDevice, via TrouBLE + nrf-sdc.
                 // Also self-recovering.
                 if value == "trouble-probe" {
+                    options.package = BOARD_PACKAGE.to_string();
                     options.features = "board-xiao-nrf52840,trouble-probe".to_string();
                     options.monitor = false;
                 }
@@ -144,7 +158,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
     let elf = if options.skip_build {
         firmware_elf(&root, &options.binary)
     } else {
-        build_firmware(&root, &options.binary, &options.features)?
+        build_firmware(&root, &options.package, &options.binary, &options.features)?
     };
     let hex = objcopy_to_hex(&root, &elf)?;
     let package = generate_package(&root, &hex)?;
@@ -199,7 +213,12 @@ fn firmware_elf(root: &Path, binary: &str) -> PathBuf {
         .join(binary)
 }
 
-fn build_firmware(root: &Path, binary: &str, features: &str) -> Result<PathBuf, String> {
+fn build_firmware(
+    root: &Path,
+    package: &str,
+    binary: &str,
+    features: &str,
+) -> Result<PathBuf, String> {
     println!("flash: building {binary} [{features}]");
     // rustc on this box intermittently dies with STATUS_HEAP_CORRUPTION mid
     // build. It is not deterministic and not ours; retry rather than reporting
@@ -213,6 +232,8 @@ fn build_firmware(root: &Path, binary: &str, features: &str) -> Result<PathBuf, 
                 "build",
                 "--release",
                 "--no-default-features",
+                "-p",
+                package,
                 "--bin",
                 binary,
                 "--features",
