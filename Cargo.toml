@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members  = ["crates/firmware", "crates/core", "crates/hil"]
+members  = ["crates/firmware", "crates/board-nrf52840", "crates/core", "crates/hil"]
 # Bare `cargo` commands (test, build, clippy) operate on the host-testable `core`
 # crate, so `cargo test` from the repo root "just works" — no target flags. The
 # firmware targets the nRF52840 and is built from `crates/firmware/`, whose own

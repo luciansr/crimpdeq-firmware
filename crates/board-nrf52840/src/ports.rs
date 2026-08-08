@@ -5,19 +5,19 @@
 //! `embassy_sync` channels, the PWM driving both LEDs — stays here, and the
 //! application above sees only the trait.
 
+use core::cell::RefCell;
+
 #[cfg(feature = "status-led")]
 use crimpdeq_core::{platform::Indicator, status::DeviceStatus};
 use crimpdeq_core::{
     platform::{BatterySensor, Clock, PacketSink, PowerControl, StateCell},
     progressor::{Response, state::DeviceState},
 };
+use critical_section::Mutex;
 use embassy_nrf::{gpio::Output, saadc::Saadc};
 use embassy_time::{Duration, Timer};
 
-use crate::{
-    DEVICE_STATE,
-    progressor::{DataPoint, DataPointChannels, now_ms},
-};
+use crate::progressor::{DataPoint, DataPointChannels, now_ms};
 
 /// The board's monotonic clock, backed by `embassy_time`.
 ///
@@ -32,10 +32,18 @@ impl Clock for BoardClock {
     }
 }
 
-/// The one shared [`DeviceState`], behind a critical section.
+/// The one shared [`DeviceState`].
 ///
-/// Zero-sized, because the state itself is the `DEVICE_STATE` static. This type
-/// exists to give the application a handle it can hold without knowing that.
+/// A `critical_section::Mutex<RefCell<_>>` because this controller is
+/// single-core with a cooperative executor: the only concurrent access is from
+/// an interrupt, and masking them is both the cheapest and the only correct
+/// answer here. A different controller is free to answer the port differently.
+static DEVICE_STATE: Mutex<RefCell<DeviceState>> = Mutex::new(RefCell::new(DeviceState::new()));
+
+/// The shared device state, as a [`StateCell`].
+///
+/// Zero-sized, because the state itself is the static above. This type exists to
+/// give the application a handle it can hold without knowing that.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SharedState;
 
@@ -156,3 +164,16 @@ impl Indicator for crate::status_led::StatusLed<'static> {
         crate::status_led::REFRESH_HZ
     }
 }
+
+/// Whatever this board shows status on.
+///
+/// `#[embassy_executor::task]` needs a concrete type, so the choice is made once
+/// here rather than at every call site. A build without the LED gets
+/// [`NoIndicator`], which is zero-sized and whose methods are empty — the
+/// application runs the same loop either way and the linker drops what it would
+/// have called.
+#[cfg(feature = "status-led")]
+pub type BoardIndicator = crate::status_led::StatusLed<'static>;
+/// Whatever this board shows status on. See the `status-led` variant.
+#[cfg(not(feature = "status-led"))]
+pub type BoardIndicator = crimpdeq_core::platform::NoIndicator;

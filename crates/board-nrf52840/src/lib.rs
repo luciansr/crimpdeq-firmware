@@ -1,0 +1,44 @@
+//! The Seeed Studio XIAO nRF52840 controller.
+//!
+//! Everything specific to this silicon is here and nowhere else: the pin map,
+//! the load-cell drivers and their buses, the BLE stack, calibration flash, both
+//! status LEDs, the USB diagnostics console, and the boot sequence that has to
+//! interleave all of it in one particular order.
+//!
+//! # The boundary
+//!
+//! The application is `crimpdeq-core`. It cannot name this crate — cargo will
+//! not let it, because the dependency points this way — so "no board code in
+//! the application" is a property of the build graph rather than a rule someone
+//! has to remember. What this crate offers upward is the port implementations in
+//! [`ports`] plus [`Board::init`], and the binary above wires the two together.
+//!
+//! # Why boot is not a trait method
+//!
+//! [`Board::init`] is inherent rather than something like `Controller::split`,
+//! because startup here is genuinely irregular and pretending otherwise would
+//! cost more than it bought. It interleaves with the diagnostics console's boot
+//! staging; VBUS has to be sampled *before* the radio starts, because reading a
+//! SoftDevice-restricted register afterwards returns zero and looks exactly like
+//! an unplugged board; and the startup RGB has to be released before the PWM
+//! driver can claim the same three pins. The traits exist so the *application*
+//! is generic — not to claim that every board comes up the same way.
+
+#![no_std]
+
+pub mod ble;
+#[cfg(feature = "sensor-hx711")]
+pub mod hx711;
+pub mod pins;
+pub mod ports;
+pub mod progressor;
+pub mod rates;
+pub mod sensors;
+#[cfg(feature = "status-led")]
+pub mod status_led;
+pub mod storage;
+pub mod usb_diag;
+
+mod init;
+
+pub use init::{Board, Parts};

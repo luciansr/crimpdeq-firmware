@@ -1,0 +1,179 @@
+[package]
+authors     = ["Sergio Gasquez <sergio.gasquez@gmail.com>"]
+edition     = "2024"
+license     = "MIT OR Apache-2.0"
+name        = "crimpdeq-board-nrf52840"
+version     = "0.1.0"
+description = "Seeed Studio XIAO nRF52840 controller for Crimpdeq: every port, and nothing above them"
+
+# Everything here is specific to this controller. The application
+# (`crimpdeq-core`) cannot name this crate — cargo will not let it, because the
+# dependency points the other way — so the layering is enforced by the build
+# graph rather than by convention. A second controller is a sibling of this
+# crate with the same public surface and no change above it.
+
+[features]
+default = []
+# Board selection. One variant today, kept as a feature so a second XIAO-family
+# board is a flag rather than a fork.
+board-xiao-nrf52840 = [] # Seeed Studio XIAO nRF52840 / nRF52840 Sense.
+
+# Sensor selection (mutually exclusive; see `src/sensors.rs`).
+sensor-hx711   = [] # Bit-banged HX711 (upstream default).
+sensor-nau7802 = [] # NAU7802 over I2C.
+sensor-ads1220 = ["dep:embedded-hal-bus"] # ADS1220 over SPI (ratiometric).
+# NAU7802 output data rate (defaults to 80 SPS when neither is set).
+nau-rate-80  = []
+nau-rate-320 = []
+# ADS1220 output data rate (defaults to 90 SPS when none is set).
+ads-rate-90   = []
+ads-rate-330  = []
+ads-rate-1000 = []
+
+# Test mode: a synthetic load cell in place of a real ADC. Counts as a *sensor*
+# selection, so it is mutually exclusive with every `sensor-*` feature.
+test-mode = ["crimpdeq-core/test-mode"]
+# Simulated ADC acquisition rate (defaults to 80 SPS when none is set).
+mock-rate-80   = []
+mock-rate-250  = []
+mock-rate-320  = []
+mock-rate-330  = []
+mock-rate-1000 = []
+
+# BLE report rate, independent of the ADC rate (see `src/rates.rs`).
+#
+# These are an application choice, not a property of the silicon, and the plan
+# for this refactor put them in the binary. They are here instead for one
+# concrete reason: `DataPoint` implements TrouBLE's `AsGatt`, so it has to live
+# wherever `trouble-host` does — and its buffer is sized by the report rate. The
+# rate has to be visible where the packet type is. The binary declares these
+# features and forwards them, so the choice is still made there.
+report-rate-native = []
+report-rate-40     = []
+report-rate-80     = []
+report-rate-125    = []
+report-rate-160    = []
+report-rate-250    = []
+report-rate-320    = []
+report-rate-500    = []
+report-rate-1000   = []
+
+# USB CDC diagnostics console: live log lines, retained panics, safe mode, and
+# 1200-baud/`dfu` entry into the factory bootloader so flashing needs no button
+# press. It holds HFXO on for USBD, so take it out of the binary's `default`
+# before shipping on battery.
+usb-diag = []
+# Bench bring-up binaries. They live here rather than in the application binary
+# because every one of them drives peripherals directly — which is the whole
+# point of a bring-up tool, and exactly what the application must not do.
+#
+# Standalone direct-GPIO onboard RGB cycle used for bench diagnosis.
+led-self-test = ["dep:cortex-m-rt", "dep:defmt-rtt"]
+# Minimal TrouBLE advertising probe. The stack itself is no longer optional — it
+# is how the firmware does BLE — so this feature only selects the binary.
+trouble-probe = ["dep:cortex-m-rt", "dep:defmt-rtt"]
+# Minimal S140 advertising probe, kept as the control experiment that settled
+# the stack choice. It is the only thing left that pulls in `nrf-softdevice`,
+# and it must be built alone (`--bin sd-probe`): `nrf-softdevice` and
+# `nrf-mpsl` both provide the `critical-section` implementation, and only one
+# may be linked per image.
+sd-probe = ["dep:nrf-softdevice", "dep:cortex-m-rt", "dep:defmt-rtt"]
+
+# External D6 WS2812-family LED plus the XIAO built-in RGB LED. Gates exactly
+# what it names — the PWM drivers and the pins. `crimpdeq_core::status` is
+# unconditional, so a build without this uses `platform::NoIndicator` rather
+# than a `#[cfg]` at every call site.
+status-led = []
+
+[dependencies]
+crimpdeq-core = { path = "../core", default-features = false }
+
+arrayvec         = { version = "0.7.6", default-features = false }
+critical-section = "1.2.0"
+cortex-m         = "0.7.7"
+defmt            = "1.1.0"
+embassy-futures  = { version = "0.1.2", features = ["defmt"] }
+embassy-nrf      = { version = "0.11", default-features = false, features = [
+    "defmt",
+    "gpiote",
+    "nrf52840",
+    "rt",
+    "time-driver-rtc1",
+    "unstable-pac",
+] }
+embassy-sync           = { version = "0.8", features = ["defmt"] }
+embassy-time           = { version = "0.5.1", features = ["defmt"] }
+embassy-usb            = { version = "0.6.0", default-features = false, features = ["defmt"] }
+embassy-executor       = { version = "0.10.0", default-features = false, features = [
+    "defmt",
+] }
+# Only the bench binaries need their own entry point, logger transport and
+# executor flavour; the library itself is linked into the application binary,
+# which supplies all three.
+cortex-m-rt = { version = "0.7.5", features = ["set-vtor"], optional = true }
+defmt-rtt   = { version = "1.1.0", optional = true }
+# crates.io 0.1.0 still depends on the legacy nrf52840-pac and conflicts with
+# current embassy-nrf vector table. Pin the official post-PAC-removal source.
+nrf-softdevice = { optional = true, git = "https://github.com/embassy-rs/nrf-softdevice", rev = "b0ac850c0a5a05b8a5aef4f752b48115755b8542", default-features = false, features = [
+    "ble-gatt-server",
+    "ble-peripheral",
+    "critical-section-impl",
+    "defmt",
+    "macros",
+    "nrf52840",
+    "s140",
+] }
+embedded-hal           = "1.0.0"
+embedded-hal-bus       = { version = "0.3.0", features = ["async"], optional = true }
+embedded-storage       = "0.3.1"
+embedded-storage-async = "0.4.1"
+heapless               = "0.9.1"
+static_cell            = "2.1.1"
+
+# Pure-Rust BLE stack over Nordic's SoftDevice *Controller* (a linked library,
+# not the flashed S140 image). The four move together: `trouble-host` and
+# `nrf-sdc` must agree on `bt-hci`, and both must agree with `embassy-nrf` on
+# `embassy-sync`. `nrf-mpsl`/`nrf-sdc` are redirected to a pinned git revision
+# by the `[patch.crates-io]` block in the workspace root.
+#
+# `nrf-mpsl` provides the `critical-section` implementation for the whole image,
+# which is why it lives here rather than in the binary: exactly one crate may.
+bt-hci   = { version = "0.9", default-features = false }
+nrf-mpsl = { version = "0.3", default-features = false, features = [
+    "critical-section-impl",
+    "defmt",
+    "nrf52840",
+] }
+# `multirole` (= peripheral + central), even though Crimpdeq is only ever a
+# peripheral. It selects which of Nordic's three prebuilt controller archives is
+# linked, and `trouble-host`'s control runner calls `LeCreateConnCancel`,
+# `LeSetScanEnable` and `LeSetExtAdvEnable` unconditionally — only
+# `libsoftdevice_controller_multirole.a` defines all three. `peripheral`
+# compiles cleanly and then fails at link with three undefined symbols.
+nrf-sdc = { version = "0.4", default-features = false, features = [
+    "defmt",
+    "nrf52840",
+    "multirole",
+] }
+trouble-host = { version = "0.7", default-features = false, features = [
+    "defmt",
+    "derive",
+    "gatt",
+    "peripheral",
+    "default-packet-pool",
+] }
+
+[[bin]]
+name             = "led-self-test"
+path             = "src/bin/led_self_test.rs"
+required-features = ["led-self-test"]
+
+[[bin]]
+name             = "trouble-probe"
+path             = "src/bin/trouble_probe.rs"
+required-features = ["trouble-probe"]
+
+[[bin]]
+name             = "sd-probe"
+path             = "src/bin/sd_probe.rs"
+required-features = ["sd-probe"]

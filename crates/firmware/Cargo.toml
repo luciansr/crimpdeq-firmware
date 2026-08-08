@@ -8,46 +8,46 @@ version = "0.3.1"
 [features]
 default = ["board-xiao-nrf52840", "sensor-hx711", "status-led", "usb-diag"]
 # Board selection (mutually exclusive; see `src/board.rs`).
-board-xiao-nrf52840 = [] # Seeed Studio XIAO nRF52840 / nRF52840 Sense.
+board-xiao-nrf52840 = ["crimpdeq-board-nrf52840/board-xiao-nrf52840"] # Seeed Studio XIAO nRF52840 / nRF52840 Sense.
 # Sensor selection (mutually exclusive; see `src/sensor.rs`).
-sensor-hx711 = []   # Bit-banged HX711 (upstream default).
-sensor-nau7802 = [] # NAU7802 over I2C.
-sensor-ads1220 = ["dep:embedded-hal-bus"] # ADS1220 over SPI (ratiometric).
+sensor-hx711 = ["crimpdeq-board-nrf52840/sensor-hx711"]   # Bit-banged HX711 (upstream default).
+sensor-nau7802 = ["crimpdeq-board-nrf52840/sensor-nau7802"] # NAU7802 over I2C.
+sensor-ads1220 = ["crimpdeq-board-nrf52840/sensor-ads1220"] # ADS1220 over SPI (ratiometric).
 # NAU7802 output data rate (defaults to 80 SPS when neither is set).
-nau-rate-80 = []
-nau-rate-320 = []
+nau-rate-80 = ["crimpdeq-board-nrf52840/nau-rate-80"]
+nau-rate-320 = ["crimpdeq-board-nrf52840/nau-rate-320"]
 # ADS1220 output data rate (defaults to 90 SPS when none is set).
-ads-rate-90 = []
-ads-rate-330 = []
-ads-rate-1000 = []
+ads-rate-90 = ["crimpdeq-board-nrf52840/ads-rate-90"]
+ads-rate-330 = ["crimpdeq-board-nrf52840/ads-rate-330"]
+ads-rate-1000 = ["crimpdeq-board-nrf52840/ads-rate-1000"]
 
 # Test mode: a synthetic load cell in place of a real ADC. Counts as a *sensor*
 # selection, so it is mutually exclusive with every `sensor-*` feature — you
 # cannot bolt it onto a production build by adding a flag, you have to drop the
 # real sensor first. Off by default; see `src/sensor.rs` and `CLAUDE.md`.
-test-mode = ["crimpdeq-core/test-mode"]
+test-mode = ["crimpdeq-core/test-mode", "crimpdeq-board-nrf52840/test-mode"]
 # Simulated ADC acquisition rate (defaults to 80 SPS when none is set).
-mock-rate-80 = []
-mock-rate-250 = []
-mock-rate-320 = []
+mock-rate-80 = ["crimpdeq-board-nrf52840/mock-rate-80"]
+mock-rate-250 = ["crimpdeq-board-nrf52840/mock-rate-250"]
+mock-rate-320 = ["crimpdeq-board-nrf52840/mock-rate-320"]
 # Impersonates an ADS1220 at 330 SPS. Like the ADC it models, no offered report
 # rate divides it, so it only pairs with report-rate-native.
-mock-rate-330 = []
-mock-rate-1000 = []
+mock-rate-330 = ["crimpdeq-board-nrf52840/mock-rate-330"]
+mock-rate-1000 = ["crimpdeq-board-nrf52840/mock-rate-1000"]
 
 # BLE report rate, independent of the ADC rate (see `src/rates.rs`). The default
 # is `report-rate-native`: report at the ADC rate, ratio 1, which is exactly what
 # every build did before the resampler existed. The report rate must divide the
 # ADC rate exactly; invalid pairs are a compile error.
-report-rate-native = []
-report-rate-40 = []
-report-rate-80 = []
-report-rate-125 = []
-report-rate-160 = []
-report-rate-250 = []
-report-rate-320 = []
-report-rate-500 = []
-report-rate-1000 = []
+report-rate-native = ["crimpdeq-board-nrf52840/report-rate-native"]
+report-rate-40 = ["crimpdeq-board-nrf52840/report-rate-40"]
+report-rate-80 = ["crimpdeq-board-nrf52840/report-rate-80"]
+report-rate-125 = ["crimpdeq-board-nrf52840/report-rate-125"]
+report-rate-160 = ["crimpdeq-board-nrf52840/report-rate-160"]
+report-rate-250 = ["crimpdeq-board-nrf52840/report-rate-250"]
+report-rate-320 = ["crimpdeq-board-nrf52840/report-rate-320"]
+report-rate-500 = ["crimpdeq-board-nrf52840/report-rate-500"]
+report-rate-1000 = ["crimpdeq-board-nrf52840/report-rate-1000"]
 
 # USB CDC diagnostics console: live log lines, retained panics, safe mode, and
 # 1200-baud/`dfu` entry into the factory bootloader so flashing needs no button
@@ -55,136 +55,44 @@ report-rate-1000 = []
 # Serial/JTAG peripheral and no probe is attached, so this is the only way to
 # see what the firmware is doing. It holds HFXO on for USBD, so take it out of
 # `default` before shipping on battery.
-usb-diag = []
+usb-diag = ["crimpdeq-board-nrf52840/usb-diag"]
 # External D6 WS2812-family LED plus the XIAO's built-in RGB LED.
 #
 # Forwards nothing any more: `crimpdeq_core::status` is unconditional, so a
 # build without this feature still has `DeviceStatus` and uses
 # `platform::NoIndicator` instead of a `#[cfg]` at every call site. What this
 # feature now gates is exactly what it names — the PWM drivers and the pins.
-status-led = []
-# Standalone direct-GPIO onboard RGB cycle used for bench diagnosis.
-led-self-test = []
-# Minimal S140 advertising probe, kept as the control experiment that settled
-# the stack choice. It is the only thing left that pulls in `nrf-softdevice`,
-# and it must be built alone (`--bin sd-probe`): two crates cannot both provide
-# the `critical-section` implementation in one image.
-sd-probe = ["dep:nrf-softdevice"]
-# TrouBLE + nrf-sdc: BLE without the factory SoftDevice, and therefore without
-# the MBR/SoftDevice seam that the S140 path keeps failing in. See
-# `src/bin/trouble_probe.rs`.
-# Minimal TrouBLE advertising probe. The stack itself is no longer optional —
-# it is how the firmware does BLE — so this feature only selects the binary.
-trouble-probe = []
+status-led = ["crimpdeq-board-nrf52840/status-led"]
 
-[[bin]]
-name = "led-self-test"
-path = "src/bin/led_self_test.rs"
-required-features = ["led-self-test"]
-
-[[bin]]
-name = "trouble-probe"
-path = "src/bin/trouble_probe.rs"
-required-features = ["trouble-probe"]
-
-[[bin]]
-name = "sd-probe"
-path = "src/bin/sd_probe.rs"
-required-features = ["sd-probe"]
 
 [dependencies]
-# `default-features = false` keeps the mock, the vendor opcode and `libm` out of
-# production builds; the `test-mode` / `status-led` features above opt back in.
+# The application: hardware-agnostic, host-tested, and unable to name a board
+# crate — cargo enforces that, because the dependency points the other way.
 crimpdeq-core = { path = "../core", default-features = false }
+# The controller. Swapping boards is changing this line and the forwarding
+# above; nothing else in this crate mentions a peripheral.
+crimpdeq-board-nrf52840 = { path = "../board-nrf52840", default-features = false }
 
-arrayvec = { version = "0.7.6", default-features = false }
-critical-section = "1.2.0"
 cortex-m = "0.7.7"
 # `set-vtor` is required, not cosmetic. The factory bootloader jumps to the
-# application without pointing VTOR at its vector table, so without this the
-# CPU keeps using whatever table the bootloader left behind: `main` runs, but
-# no interrupt handler of ours is ever reached. Everything that needs an
-# interrupt — USB enumeration, the RTC1 time driver behind every `Timer` and
-# therefore every `await` — silently never completes, while plain GPIO and
-# busy-wait code works perfectly. That asymmetry is what identified it.
+# application without pointing VTOR at its vector table, so without this the CPU
+# keeps using whatever table the bootloader left behind: `main` runs, but no
+# interrupt handler of ours is ever reached. Everything that needs an interrupt —
+# USB enumeration, the RTC1 time driver behind every `Timer` and therefore every
+# `await` — silently never completes, while plain GPIO and busy-wait code works
+# perfectly. That asymmetry is what identified it.
 cortex-m-rt = { version = "0.7.5", features = ["set-vtor"] }
-defmt = "1.1.0"
-defmt-rtt = "1.1.0"
+defmt       = "1.1.0"
+# The defmt transport. Linked here because exactly one crate in an image may
+# provide the global logger.
+defmt-rtt        = "1.1.0"
 embassy-executor = { version = "0.10.0", default-features = false, features = [
     "defmt",
     "executor-thread",
     "platform-cortex-m",
 ] }
-embassy-futures = { version = "0.1.2", features = ["defmt"] }
-embassy-nrf = { version = "0.11", default-features = false, features = [
-    "defmt",
-    "gpiote",
-    "nrf52840",
-    "rt",
-    "time-driver-rtc1",
-    "unstable-pac",
-] }
-embassy-sync = { version = "0.8", features = ["defmt"] }
 embassy-time = { version = "0.5.1", features = ["defmt"] }
-embassy-usb = { version = "0.6.0", default-features = false, features = ["defmt"] }
-embedded-hal = "1.0.0"
-embedded-hal-bus = { version = "0.3.0", features = ["async"], optional = true }
-embedded-storage = "0.3.1"
-embedded-storage-async = "0.4.1"
-heapless = "0.9.1"
-# crates.io 0.1.0 still depends on the legacy nrf52840-pac and conflicts with
-# current embassy-nrf's vector table. Pin the official post-PAC-removal source.
-nrf-softdevice = { optional = true, git = "https://github.com/embassy-rs/nrf-softdevice", rev = "b0ac850c0a5a05b8a5aef4f752b48115755b8542", default-features = false, features = [
-    "ble-gatt-server",
-    "ble-peripheral",
-    "critical-section-impl",
-    "defmt",
-    "macros",
-    "nrf52840",
-    "s140",
-] }
-static_cell = "2.1.1"
-# Pure-Rust BLE stack over Nordic's SoftDevice *Controller* (a linked library,
-# not the flashed S140 image). This is the combination TrouBLE's own nRF52
-# example uses, and the four move together: `trouble-host` and `nrf-sdc` must
-# agree on `bt-hci`, and both must agree with `embassy-nrf` on `embassy-sync`.
-# `nrf-mpsl`/`nrf-sdc` are redirected to a pinned git revision by the
-# `[patch.crates-io]` block in the workspace root — see the note there, which
-# includes the one-time Windows symlink step.
-#
-# Both nrf-mpsl and nrf-softdevice provide a `critical-section` implementation
-# and only one may be linked per image, which is why `sd-probe` is built as its
-# own binary rather than alongside the firmware.
-bt-hci = { version = "0.9", default-features = false }
-nrf-mpsl = { version = "0.3", default-features = false, features = [
-    "critical-section-impl",
-    "defmt",
-    "nrf52840",
-] }
-# `multirole` (= peripheral + central), even though Crimpdeq is only ever a
-# peripheral. It selects which of Nordic's three prebuilt controller archives is
-# linked, and `trouble-host`'s control runner needs the whole HCI command set
-# regardless of the roles in use: its startup and cancellation paths call
-# `LeCreateConnCancel`, `LeSetScanEnable` and `LeSetExtAdvEnable`
-# unconditionally, and only `libsoftdevice_controller_multirole.a` defines all
-# three. Linking `peripheral` instead compiles cleanly and then fails with three
-# undefined symbols.
-#
-# It costs image size, not behaviour. What the radio actually does is chosen at
-# runtime by the `Builder` in `src/ble.rs`, which asks for advertising and the
-# peripheral role and nothing else.
-nrf-sdc = { version = "0.4", default-features = false, features = [
-    "defmt",
-    "nrf52840",
-    "multirole",
-] }
-trouble-host = { version = "0.7", default-features = false, features = [
-    "defmt",
-    "derive",
-    "gatt",
-    "peripheral",
-    "default-packet-pool",
-] }
+
 # NOTE: build profiles ([profile.*]) live in the workspace-root Cargo.toml.
 # Cargo ignores profiles declared in a non-root member, so keeping them here
 # would silently drop the firmware's release optimization settings.

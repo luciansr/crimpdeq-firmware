@@ -46,10 +46,10 @@ pub use crimpdeq_core::rates::MAX_SAMPLES_PER_PACKET;
 pub const ADC_RATE_HZ: u32 = 80;
 
 #[cfg(all(feature = "sensor-nau7802", not(feature = "test-mode")))]
-pub const ADC_RATE_HZ: u32 = crate::sensor::NAU_CONFIG.rate.samples_per_second();
+pub const ADC_RATE_HZ: u32 = crate::sensors::NAU_CONFIG.rate.samples_per_second();
 
 #[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
-pub const ADC_RATE_HZ: u32 = crate::sensor::ADS_CONFIG.rate.samples_per_second();
+pub const ADC_RATE_HZ: u32 = crate::sensors::ADS_CONFIG.rate.samples_per_second();
 
 /// The mock impersonates any acquisition rate, so test mode can exercise ratios
 /// no real sensor here reaches.

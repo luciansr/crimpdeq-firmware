@@ -44,6 +44,19 @@ jobs:
       - name: Clippy (no default features)
         run: cargo clippy -p crimpdeq-core --no-default-features -- -D warnings
 
+  # The controller/application boundary. Cargo already enforces the important
+  # half — `crimpdeq-core` cannot name a board crate, because the dependency
+  # points the other way — so this catches the half cargo cannot: the binary
+  # quietly growing hardware code again, or `crimpdeq-core` picking up a HAL.
+  layering:
+    name: Layering | controller boundary
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Check the boundary
+        run: bash tools/check-layering.sh
+
   # The hardware-in-the-loop harness. Its hardware tests are `#[ignore]`d and
   # there is no board here, so CI runs the host-testable half: the independent
   # wire-format decoder, the capture statistics, and the build matrix's own

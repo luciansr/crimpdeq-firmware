@@ -345,6 +345,20 @@ dependencies = [
 name = "crimpdeq"
 version = "0.3.1"
 dependencies = [
+ "cortex-m",
+ "cortex-m-rt",
+ "crimpdeq-board-nrf52840",
+ "crimpdeq-core",
+ "defmt 1.1.1",
+ "defmt-rtt",
+ "embassy-executor",
+ "embassy-time",
+]
+
+[[package]]
+name = "crimpdeq-board-nrf52840"
+version = "0.1.0"
+dependencies = [
  "arrayvec",
  "bt-hci",
  "cortex-m",
