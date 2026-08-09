@@ -284,6 +284,10 @@ pub async fn serve<S, C>(
     device_name: &str,
     state: S,
     clock: C,
+    // Forwarded, never interpreted. What a client's `Shutdown` means is an
+    // application choice; this crate only knows which bytes arrived. Same
+    // arrangement as `BuildInfo`.
+    on_shutdown: crimpdeq_core::progressor::state::OnShutdown,
 ) -> !
 where
     S: StateCell + Copy,
@@ -352,7 +356,14 @@ where
         // at up to 45 a second to buy no policy at all.
         let link = NrfLink { conn: &conn };
         match select(
-            crimpdeq_core::app::control::serve(link, state, clock, channels, log_command),
+            crimpdeq_core::app::control::serve(
+                link,
+                state,
+                clock,
+                channels,
+                on_shutdown,
+                log_command,
+            ),
             notifications(server, &conn, channels),
         )
         .await

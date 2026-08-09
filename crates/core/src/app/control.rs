@@ -11,7 +11,7 @@ use crate::{
     progressor::{
         ControlOpCode,
         MAX_CONTROL_POINT_PAYLOAD,
-        state::{Outcome, Rejection, process},
+        state::{OnShutdown, Outcome, Rejection, process},
     },
 };
 
@@ -64,6 +64,7 @@ pub async fn serve<L, S, C, K>(
     state: S,
     clock: C,
     sink: K,
+    on_shutdown: OnShutdown,
     mut on_step: impl FnMut(Step),
 ) -> Ended
 where
@@ -74,7 +75,13 @@ where
 {
     let mut buffer = [0u8; MAX_CONTROL_POINT_PAYLOAD];
     while let Some(length) = link.next_command(&mut buffer).await {
-        on_step(handle(&buffer[..length], &state, &clock, &sink));
+        on_step(handle(
+            &buffer[..length],
+            &state,
+            &clock,
+            &sink,
+            on_shutdown,
+        ));
     }
 
     let now = clock.now_ms();
@@ -92,6 +99,7 @@ pub fn handle<S: StateCell, C: Clock, K: PacketSink>(
     state: &S,
     clock: &C,
     sink: &K,
+    on_shutdown: OnShutdown,
 ) -> Step {
     // Read the clock once: this is the instant the write arrived, and every path
     // below stamps activity with the same value.
@@ -112,7 +120,7 @@ pub fn handle<S: StateCell, C: Clock, K: PacketSink>(
         if op_code.counts_as_activity() {
             device_state.record_activity(now);
         }
-        process(op_code, command, now, device_state)
+        process(op_code, command, now, on_shutdown, device_state)
     });
 
     match outcome {
@@ -185,11 +193,16 @@ mod tests {
         }
 
         fn handle(&self, command: &[u8]) -> Step {
+            self.handle_with(command, OnShutdown::default())
+        }
+
+        fn handle_with(&self, command: &[u8], on_shutdown: OnShutdown) -> Step {
             handle(
                 command,
                 &self.state,
                 &TestClock::new(&self.time),
                 &self.sink,
+                on_shutdown,
             )
         }
 
@@ -205,6 +218,7 @@ mod tests {
                 &self.state,
                 TestClock::new(&self.time),
                 &self.sink,
+                OnShutdown::default(),
                 |step| steps.push(step),
             ));
             (ended, steps)
@@ -390,6 +404,7 @@ mod tests {
             &harness.state,
             &TestClock::new(&harness.time),
             &FullSink,
+            OnShutdown::default(),
         );
         assert_eq!(step, Step::AnswerDropped(ControlOpCode::SampleBattery));
     }
@@ -431,10 +446,7 @@ mod tests {
     #[test]
     fn shutdown_reaches_the_sleep_state_when_the_build_obeys_it() {
         let harness = Harness::new();
-        harness
-            .state
-            .with_mut(|state| state.shutdown_command_powers_off = true);
-        harness.handle(&write(ControlOpCode::Shutdown, &[]));
+        harness.handle_with(&write(ControlOpCode::Shutdown, &[]), OnShutdown::PowerOff);
         assert_eq!(
             harness.state.with(|state| state.sleep_state),
             SleepState::Requested(SleepReason::ShutdownCommand)

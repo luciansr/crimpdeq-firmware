@@ -54,11 +54,16 @@ flipping it is the power cycle. It is still surprising that a routine app
 disconnect requires physically touching the hardware before the device can be
 used again.
 
-**Fixed, by option 3 below.** `app::sleep::Policy::shutdown_command_powers_off`
-decides what `0x6E` means, and it defaults to **false**: the command stops any
-measurement and leaves the device idle, and only the idle timeout can still reach
-System OFF. The firmware publishes the policy into `DeviceState` at boot, next to
-the identity, because the decision is made where the command is applied.
+**Fixed, by option 3 below.** `progressor::state::OnShutdown` decides what `0x6E`
+means, and it defaults to `GoIdle`: the command stops any measurement and leaves
+the device idle, and only the idle timeout can still reach System OFF.
+
+It is a **parameter threaded from the binary** — `ON_SHUTDOWN` in `main.rs`, down
+through `board::ble::serve` (which forwards it without interpreting it) to
+`control::serve` and `state::process`. It was briefly a field on `DeviceState`,
+which was wrong twice over: it is not state, since it never changes after boot,
+and putting it there made every consumer of the device state carry a decision
+none of them make.
 
 The reasoning is that **a disconnect is not a user asking to power down.** On a
 device with a physical switch — which is the intended build — the user already
@@ -67,8 +72,8 @@ rather than System OFF's residual microamps. Letting a closing browser tab reach
 System OFF buys nothing and costs a device that appears broken.
 
 This is a deliberate deviation from the published protocol, so the literal
-behaviour is still available: `Policy::PRODUCTION_OBEYING_SHUTDOWN`, for a build
-with no physical switch where `0x6E` is the user's only way to power down.
+behaviour is still available: set `ON_SHUTDOWN` to `OnShutdown::PowerOff`, for a
+build with no physical switch where `0x6E` is the user's only way to power down.
 
 **The options considered**, in increasing order of behaviour change:
 

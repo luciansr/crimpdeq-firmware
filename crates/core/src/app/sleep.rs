@@ -30,51 +30,24 @@ pub struct Policy {
     pub sleep_when_idle: bool,
     /// How long with no activity counts as idle.
     pub idle_timeout_ms: u32,
-    /// Whether a client's `Shutdown` (`0x6E`) powers the device off.
-    ///
-    /// **False by default, and this is a deliberate deviation from the protocol.**
-    /// `0x6E` is a documented Tindeq command and a client is entitled to send it
-    /// — but [app.crimpdeq.com](https://app.crimpdeq.com/) sends it as *disconnect
-    /// cleanup*, so closing a browser tab powers the device down. Since System OFF
-    /// here arms no wake source, that leaves a device the user never switched off
-    /// needing a power cycle before it can be used again. `ISSUES.md` §1.
-    ///
-    /// With this false, `0x6E` stops any measurement and leaves the device idle,
-    /// and only the idle timeout can still reach System OFF. The reasoning is
-    /// that a disconnect is not a user asking to power down: on a device with a
-    /// physical switch, the user already has an unambiguous power-off affordance
-    /// that also gives genuinely zero draw, so letting a closing tab reach System
-    /// OFF buys nothing and costs a support question.
-    ///
-    /// Set it true to restore the literal protocol behaviour — appropriate for a
-    /// build with no physical switch, where `0x6E` is the only way to power down.
-    pub shutdown_command_powers_off: bool,
 }
+
+// What a client's `Shutdown` does is deliberately *not* here. This policy is
+// read by the sleep loop, and that decision is made in the control loop where
+// the command arrives — a field nothing in this module reads would be config
+// filed under the wrong owner. See `progressor::state::OnShutdown`.
 
 impl Policy {
     /// What a shipped device does.
     pub const PRODUCTION: Policy = Policy {
         sleep_when_idle: true,
         idle_timeout_ms: IDLE_TIMEOUT_MS,
-        shutdown_command_powers_off: false,
     };
 
     /// What a board that exists to be tested does.
     pub const BENCH: Policy = Policy {
         sleep_when_idle: false,
         idle_timeout_ms: IDLE_TIMEOUT_MS,
-        shutdown_command_powers_off: false,
-    };
-
-    /// A shipped device that obeys `Shutdown` literally.
-    ///
-    /// For a build with **no physical power switch**, where `0x6E` is the user's
-    /// only way to power the device down and the cost of obeying it is lower
-    /// than the cost of ignoring it. Read the field's docs before choosing this:
-    /// a client that sends `0x6E` on disconnect will strand the device.
-    pub const PRODUCTION_OBEYING_SHUTDOWN: Policy = Policy {
-        shutdown_command_powers_off: true,
-        ..Policy::PRODUCTION
     };
 }
 

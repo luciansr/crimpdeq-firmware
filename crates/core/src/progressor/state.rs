@@ -114,17 +114,6 @@ pub struct DeviceState {
     /// with `env!`. Boot resolves it once and stores it alongside the identity it
     /// belongs with.
     pub app_version: &'static [u8],
-    /// Whether a client's `Shutdown` (`0x6E`) powers the device off.
-    ///
-    /// Build configuration, not runtime state: the firmware publishes
-    /// `app::sleep::Policy::shutdown_command_powers_off` here at boot, next to
-    /// the identity, for the same reason it publishes those — the decision is
-    /// made where the command is applied, and this is the only thing that
-    /// reaches there.
-    ///
-    /// Defaults to `false`, which is a deliberate protocol deviation. See the
-    /// policy field's docs and `ISSUES.md` §1.
-    pub shutdown_command_powers_off: bool,
     /// A test-mode command waiting for the measurement task to apply it.
     #[cfg(feature = "test-mode")]
     pub pending_test_command: Option<crate::progressor::TestCommand>,
@@ -164,7 +153,6 @@ impl DeviceState {
             rfd_epoch: 0,
             device_id: PLACEHOLDER_DEVICE_ID,
             app_version: b"",
-            shutdown_command_powers_off: false,
             #[cfg(feature = "test-mode")]
             pending_test_command: None,
         }
@@ -314,6 +302,35 @@ pub enum Outcome {
     Rejected(Rejection),
 }
 
+/// What a client's `Shutdown` (`0x6E`) does on this build.
+///
+/// **Build configuration, threaded in rather than stored.** It was briefly a
+/// field on [`DeviceState`], which was wrong twice over: it is not state — it
+/// never changes after boot — and putting it there meant every consumer of the
+/// device state carried a decision none of them make. It is now a parameter, so
+/// the one place that acts on it is the one place that names it, and a test can
+/// exercise both without mutating a global.
+///
+/// The firmware picks it once; see `ON_SHUTDOWN` in the binary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnShutdown {
+    /// Stop any measurement and stay awake — the default.
+    ///
+    /// A deliberate deviation from the published protocol.
+    /// [app.crimpdeq.com](https://app.crimpdeq.com/) sends `0x6E` as *disconnect
+    /// cleanup*, so obeying it literally means closing a browser tab powers the
+    /// device down — and System OFF here arms no wake source, so it stays down
+    /// until a power cycle. A disconnect is not a user asking to power off.
+    /// `ISSUES.md` §1.
+    #[default]
+    GoIdle,
+    /// Request deep sleep, as the published protocol specifies.
+    ///
+    /// For a build with no physical power switch, where `0x6E` is the user's
+    /// only way to power the device down.
+    PowerOff,
+}
+
 /// Act on a decoded control-point command.
 ///
 /// Returns an immediate response when the command requires one; commands that
@@ -325,6 +342,7 @@ pub fn process(
     op_code: ControlOpCode,
     data: &[u8],
     now_ms: u32,
+    on_shutdown: OnShutdown,
     device_state: &mut DeviceState,
 ) -> Outcome {
     match op_code {
@@ -365,14 +383,13 @@ pub fn process(
             Outcome::Respond(Response::SampleBatteryVoltage(device_state.battery_voltage))
         }
         ControlOpCode::Shutdown => {
-            if device_state.shutdown_command_powers_off {
-                device_state.request_sleep(SleepReason::ShutdownCommand);
-            } else {
-                // Stop measuring and go idle instead of powering off. The
-                // activity clock is already reset by the caller — `Shutdown`
-                // counts as activity — so the idle timeout starts a fresh window
-                // from here and is still able to reach System OFF on its own.
-                device_state.stop_measurement(now_ms);
+            match on_shutdown {
+                OnShutdown::PowerOff => device_state.request_sleep(SleepReason::ShutdownCommand),
+                // Stop measuring and go idle instead. The activity clock is
+                // already reset by the caller — `Shutdown` counts as activity —
+                // so the idle timeout starts a fresh window from here and can
+                // still reach System OFF on its own.
+                OnShutdown::GoIdle => device_state.stop_measurement(now_ms),
             }
             Outcome::Handled
         }
@@ -415,7 +432,16 @@ mod tests {
     }
 
     fn apply(state: &mut DeviceState, op_code: ControlOpCode, now_ms: u32) -> Outcome {
-        process(op_code, &write(op_code, &[]), now_ms, state)
+        apply_with(state, op_code, now_ms, OnShutdown::default())
+    }
+
+    fn apply_with(
+        state: &mut DeviceState,
+        op_code: ControlOpCode,
+        now_ms: u32,
+        on_shutdown: OnShutdown,
+    ) -> Outcome {
+        process(op_code, &write(op_code, &[]), now_ms, on_shutdown, state)
     }
 
     // -- activity and the idle clock ---------------------------------------
@@ -690,7 +716,10 @@ mod tests {
         let op_code = ControlOpCode::AddCalibrationPoint;
 
         let good = write(op_code, &12.5f32.to_le_bytes());
-        assert_eq!(process(op_code, &good, 0, &mut state), Outcome::Handled);
+        assert_eq!(
+            process(op_code, &good, 0, OnShutdown::default(), &mut state),
+            Outcome::Handled
+        );
         assert_eq!(
             state.measurement_status,
             MeasurementTaskStatus::Calibration(12.5)
@@ -700,7 +729,7 @@ mod tests {
             let mut state = DeviceState::new();
             let payload = write(op_code, &bad.to_le_bytes());
             assert_eq!(
-                process(op_code, &payload, 0, &mut state),
+                process(op_code, &payload, 0, OnShutdown::default(), &mut state),
                 Outcome::Rejected(Rejection::CalibrationWeight),
                 "{bad} should be refused"
             );
@@ -715,7 +744,7 @@ mod tests {
         for length in 0..4 {
             let payload = write(op_code, &[0u8; 4][..length]);
             assert_eq!(
-                process(op_code, &payload, 0, &mut state),
+                process(op_code, &payload, 0, OnShutdown::default(), &mut state),
                 Outcome::Rejected(Rejection::CalibrationWeight),
                 "{length}-byte payload"
             );
@@ -733,7 +762,7 @@ mod tests {
         let op_code = ControlOpCode::AddCalibrationPoint;
         let payload = write(op_code, &[]);
         assert!(matches!(
-            process(op_code, &payload, 500, &mut state),
+            process(op_code, &payload, 500, OnShutdown::default(), &mut state),
             Outcome::Rejected(_)
         ));
         assert_eq!(state, before);
@@ -770,9 +799,8 @@ mod tests {
     #[test]
     fn shutdown_requests_sleep_when_the_build_obeys_it() {
         let mut state = DeviceState::new();
-        state.shutdown_command_powers_off = true;
         assert_eq!(
-            apply(&mut state, ControlOpCode::Shutdown, 0),
+            apply_with(&mut state, ControlOpCode::Shutdown, 0, OnShutdown::PowerOff),
             Outcome::Handled
         );
         assert_eq!(
@@ -835,7 +863,10 @@ mod tests {
         let op_code = ControlOpCode::TestMode;
         // `0x7F 0x09` asks the device to report its configuration.
         let payload = write(op_code, &[0x09]);
-        assert_eq!(process(op_code, &payload, 0, &mut state), Outcome::Handled);
+        assert_eq!(
+            process(op_code, &payload, 0, OnShutdown::default(), &mut state),
+            Outcome::Handled
+        );
         assert_eq!(state.pending_test_command, Some(TestCommand::QueryConfig));
     }
 
@@ -846,7 +877,7 @@ mod tests {
         let op_code = ControlOpCode::TestMode;
         let payload = write(op_code, &[]);
         assert_eq!(
-            process(op_code, &payload, 0, &mut state),
+            process(op_code, &payload, 0, OnShutdown::default(), &mut state),
             Outcome::Rejected(Rejection::TestCommand)
         );
         assert_eq!(state.pending_test_command, None);

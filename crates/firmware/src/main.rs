@@ -23,7 +23,7 @@
 #![no_main]
 
 use crimpdeq_board_nrf52840_xiao as board;
-use crimpdeq_core::{app, platform::StateCell};
+use crimpdeq_core::{app, platform::StateCell, progressor::state::OnShutdown};
 use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_time::Delay;
@@ -95,9 +95,11 @@ const CLOCK: BoardClock = BoardClock;
 //
 // A board running a mocked load cell is on a bench, and a bench board usually
 // has no pack: the divider floats, apps read that as a flat battery, and a device
-// that powers itself off over it costs a physical reset. A client's explicit
-// Shutdown is untouched in every build — that is a protocol behaviour, not a
-// bench concession, and it still sleeps.
+// that powers itself off over it costs a physical reset.
+//
+// `ON_SHUTDOWN` below is the odd one out: it is not a bench concession and does
+// not vary with `test-mode`. It is a product decision that applies to every
+// build, which is why it is a plain const rather than a policy pair.
 
 /// How this build treats the battery.
 const BATTERY_POLICY: app::battery::Policy = if cfg!(feature = "test-mode") {
@@ -112,6 +114,23 @@ const SLEEP_POLICY: app::sleep::Policy = if cfg!(feature = "test-mode") {
 } else {
     app::sleep::Policy::PRODUCTION
 };
+
+/// What a client's `Shutdown` (`0x6E`) does on this build.
+///
+/// **`GoIdle` is a deliberate deviation from the published protocol**, and the
+/// one build-time choice here that changes how the device answers a documented
+/// command. app.crimpdeq.com sends `0x6E` as *disconnect cleanup*, so obeying it
+/// literally means closing a browser tab powers the device down — and System OFF
+/// on this board arms no wake source, so it stays down until a power cycle.
+///
+/// A disconnect is not a user asking to power off. On a device with a physical
+/// switch the user already has an unambiguous power-off affordance, and one that
+/// gives genuinely zero draw rather than System OFF's residual microamps.
+///
+/// Set this to `OnShutdown::PowerOff` for a build with **no physical switch**,
+/// where `0x6E` is the only way a user can power the device down. See
+/// `ISSUES.md` §1.
+const ON_SHUTDOWN: OnShutdown = OnShutdown::GoIdle;
 
 /// Whether this build zeroes the cell at boot.
 ///
@@ -222,9 +241,6 @@ async fn main(spawner: Spawner) -> ! {
     STATE.with_mut(|state| {
         state.device_id = parts.device_id;
         state.app_version = env!("DEVICE_VERSION_NUMBER").as_bytes();
-        // Build configuration, published where the command is applied. See
-        // `SLEEP_POLICY` and `ISSUES.md` §1.
-        state.shutdown_command_powers_off = SLEEP_POLICY.shutdown_command_powers_off;
     });
 
     spawner.spawn(measurement_task(parts.channels, load_cell).unwrap());
@@ -251,6 +267,7 @@ async fn main(spawner: Spawner) -> ! {
         parts.device_name,
         STATE,
         CLOCK,
+        ON_SHUTDOWN,
     )
     .await
 }

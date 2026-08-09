@@ -84,8 +84,8 @@ By default this firmware treats `0x6E` as "stop measuring and go idle". The idle
 timeout can still reach System OFF, so a device genuinely left alone still sleeps;
 what no longer happens is a device sleeping because its client went away.
 
-`app::sleep::Policy::shutdown_command_powers_off` restores the literal behaviour
-for a build with no physical power switch. Full reasoning in
+`ON_SHUTDOWN` in the firmware (`progressor::state::OnShutdown`) restores the
+literal behaviour for a build with no physical power switch. Full reasoning in
 [`ISSUES.md`](../../ISSUES.md) §1.
 
 An app that sends `0x6E` and expects the device to disappear will instead find it
