@@ -5,11 +5,10 @@
 //! SPI device, a data-ready input pin, an async delay, and a flash-backed
 //! [`Calibration`] store, so it is unit-tested on the host with a mock bus.
 
-use embedded_hal::digital::InputPin;
 use embedded_hal_async::{delay::DelayNs, spi::SpiDevice};
 use embedded_storage::Storage;
 
-use super::{LoadCell, assemble_i24};
+use super::{LoadCell, assemble_i24, ready::DataReady};
 use crate::calibration::{Calibration, CalibrationError};
 
 // SPI commands.
@@ -63,8 +62,14 @@ pub const DEFAULT_CALIBRATION_FACTOR: f32 = 0.046_566_13;
 const TARING_SAMPLES: usize = 16;
 const CALIBRATION_SAMPLES: usize = 100;
 const RESET_DELAY_US: u32 = 500;
-const DATA_READY_POLL_ATTEMPTS: usize = 4000;
-const DATA_READY_POLL_DELAY_US: u32 = 50;
+/// Readiness waits before a conversion is declared lost.
+///
+/// With the portable polling implementation this is 4000 x 50 us = 200 ms; with
+/// an edge wait each attempt is one edge plus its own timeout. Either way it is
+/// a bounded budget, so an absent or unpowered converter reports `NotReady`
+/// rather than hanging — and since `new` writes registers to a bus that always
+/// "succeeds", a missing chip is the ordinary case here, not an exotic one.
+const DATA_READY_ATTEMPTS: usize = 4000;
 
 /// PGA gain applied to the load-cell signal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,25 +213,29 @@ impl<SpiE, PinE> From<CalibrationError> for Ads1220Error<SpiE, PinE> {
     }
 }
 
-/// ADS1220 driver over an async SPI device with a data-ready pin.
-pub struct Ads1220<SPI, DRDY, D, S> {
+/// ADS1220 driver over an async SPI device with a data-ready signal.
+///
+/// The readiness signal is a [`DataReady`] rather than a bare input pin, so a
+/// board can supply an interrupt-backed edge wait while host tests keep the
+/// portable [`PolledReady`](super::ready::PolledReady) against a mock pin.
+pub struct Ads1220<SPI, RDY, D, S> {
     spi: SPI,
-    drdy: DRDY,
+    ready: RDY,
     delay: D,
     calibration: Calibration<S>,
 }
 
-impl<SPI, DRDY, D, S, SpiE, PinE> Ads1220<SPI, DRDY, D, S>
+impl<SPI, RDY, D, S, SpiE, PinE> Ads1220<SPI, RDY, D, S>
 where
     SPI: SpiDevice<u8, Error = SpiE>,
-    DRDY: InputPin<Error = PinE>,
+    RDY: DataReady<Error = PinE>,
     D: DelayNs,
     S: Storage,
 {
     /// Create and initialise an ADS1220 in ratiometric, continuous-conversion mode.
     pub async fn new(
         spi: SPI,
-        drdy: DRDY,
+        ready: RDY,
         delay: D,
         config: Config,
         storage: S,
@@ -235,7 +244,7 @@ where
         let calibration = Calibration::new(storage, sector_size, DEFAULT_CALIBRATION_FACTOR);
         let mut device = Self {
             spi,
-            drdy,
+            ready,
             delay,
             calibration,
         };
@@ -267,20 +276,26 @@ where
         self.command(CMD_START).await
     }
 
-    /// Poll the data-ready pin, then clock out the 24-bit result.
+    /// Wait for a conversion, then clock out the 24-bit result.
+    ///
+    /// In continuous-conversion mode (`CM = 1`) the result is read by clocking
+    /// out 24 bits with no `RDATA` command, provided the read starts after the
+    /// ready signal.
     async fn read_conversion(&mut self) -> Result<i32, Ads1220Error<SpiE, PinE>> {
-        for _ in 0..DATA_READY_POLL_ATTEMPTS {
-            if self.drdy.is_low().map_err(Ads1220Error::Pin)? {
-                let mut buffer = [0u8; 3];
-                self.spi
-                    .read(&mut buffer)
-                    .await
-                    .map_err(Ads1220Error::Spi)?;
-                return Ok(assemble_i24(buffer));
-            }
-            self.delay.delay_us(DATA_READY_POLL_DELAY_US).await;
+        if !self
+            .ready
+            .wait_ready(DATA_READY_ATTEMPTS)
+            .await
+            .map_err(Ads1220Error::Pin)?
+        {
+            return Err(Ads1220Error::NotReady);
         }
-        Err(Ads1220Error::NotReady)
+        let mut buffer = [0u8; 3];
+        self.spi
+            .read(&mut buffer)
+            .await
+            .map_err(Ads1220Error::Spi)?;
+        Ok(assemble_i24(buffer))
     }
 
     async fn average_raw(&mut self, samples: usize) -> Result<f32, Ads1220Error<SpiE, PinE>> {
@@ -292,10 +307,10 @@ where
     }
 }
 
-impl<SPI, DRDY, D, S, SpiE, PinE> LoadCell for Ads1220<SPI, DRDY, D, S>
+impl<SPI, RDY, D, S, SpiE, PinE> LoadCell for Ads1220<SPI, RDY, D, S>
 where
     SPI: SpiDevice<u8, Error = SpiE>,
-    DRDY: InputPin<Error = PinE>,
+    RDY: DataReady<Error = PinE>,
     D: DelayNs,
     S: Storage,
     SpiE: core::fmt::Debug,
@@ -360,16 +375,20 @@ mod tests {
         spi::{Mock as SpiMock, Transaction as SpiTransaction},
     };
 
-    use super::*;
+    use super::{super::ready::PolledReady, *};
     use crate::test_util::MemStorage;
+
+    /// The portable readiness implementation, which is what makes this driver
+    /// testable on a laptop at all: a mock pin plus a no-op delay.
+    type TestReady = PolledReady<PinMock, NoopDelay>;
 
     fn device(
         spi: SpiMock<u8>,
         drdy: PinMock,
-    ) -> Ads1220<SpiMock<u8>, PinMock, NoopDelay, MemStorage> {
+    ) -> Ads1220<SpiMock<u8>, TestReady, NoopDelay, MemStorage> {
         Ads1220 {
             spi,
-            drdy,
+            ready: PolledReady::new(drdy, NoopDelay::new()),
             delay: NoopDelay::new(),
             calibration: Calibration::new(
                 MemStorage::new(),
@@ -472,7 +491,7 @@ mod tests {
         assert_eq!(dev.calibration.factor(), DEFAULT_CALIBRATION_FACTOR);
 
         dev.spi.done();
-        dev.drdy.done();
+        dev.ready.pin_mut().done();
     }
 
     #[test]
@@ -491,7 +510,7 @@ mod tests {
         let raw = pollster::block_on(dev.read_conversion()).unwrap();
         assert_eq!(raw, 0x0012_3456);
         dev.spi.done();
-        dev.drdy.done();
+        dev.ready.pin_mut().done();
     }
 
     #[test]
@@ -509,7 +528,7 @@ mod tests {
         let kg = pollster::block_on(dev.read_calibrated()).unwrap();
         assert!((kg - 0.08).abs() < 1e-6, "got {kg}");
         dev.spi.done();
-        dev.drdy.done();
+        dev.ready.pin_mut().done();
     }
 
     #[test]
@@ -527,6 +546,6 @@ mod tests {
         pollster::block_on(dev.power_down()).unwrap();
         pollster::block_on(dev.power_up()).unwrap();
         dev.spi.done();
-        dev.drdy.done();
+        dev.ready.pin_mut().done();
     }
 }

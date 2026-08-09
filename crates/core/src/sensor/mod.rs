@@ -15,6 +15,7 @@ pub mod mock;
 pub mod nau7802;
 #[cfg(feature = "test-mode")]
 pub mod paced;
+pub mod ready;
 #[cfg(feature = "test-mode")]
 pub mod waveform;
 

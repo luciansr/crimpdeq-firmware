@@ -543,7 +543,10 @@ impl Board {
             bus::SensorBus {
                 spi: ExclusiveDevice::new(spi_bus, cs, embassy_time::Delay)
                     .expect("SPI chip-select"),
-                drdy: Input::new(pins::ads_drdy!(peripherals), Pull::Up),
+                // Pull-up so an absent or unpowered converter reads high and
+                // times out as `NotReady`, rather than looking permanently ready
+                // on a floating input.
+                drdy: bus::Drdy::new(Input::new(pins::ads_drdy!(peripherals), Pull::Up)),
                 delay: embassy_time::Delay,
                 storage: flash,
             }

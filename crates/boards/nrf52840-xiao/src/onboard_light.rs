@@ -9,7 +9,7 @@ use embassy_nrf::{
     Peri,
     gpio::Pin,
     peripherals,
-    pwm::{DutyCycle, SimpleConfig, SimplePwm},
+    pwm::{DutyCycle, Prescaler, SimpleConfig, SimplePwm},
 };
 
 /// How often this light wants a frame.
@@ -43,6 +43,12 @@ impl<'d> OnboardRgbLight<'d> {
     ) -> Self {
         let mut config = SimpleConfig::default();
         config.max_duty = u8::MAX as u16;
+        // 16 MHz, not the 1 MHz embassy defaults to. With a 255-tick period that
+        // is a 15.9 us PWM period instead of 255 us, and the period is what
+        // every duty update waits out — see `write`. Well above any flicker
+        // threshold either way; the only thing this changes is how long the CPU
+        // is held.
+        config.prescaler = Prescaler::Div1;
         let pwm = SimplePwm::new_3ch(pwm, red, green, blue, &config);
         let mut light = Self { pwm };
         light.write(Rgb::OFF);
@@ -65,10 +71,26 @@ impl<'d> OnboardRgbLight<'d> {
     /// named for the counter, not for the waveform — but it presented as
     /// complementary colours rather than as no colours, so it read as a
     /// colour-model problem rather than a polarity one. See `ws2812::INVERTED`.
+    ///
+    /// # One transfer, not three
+    ///
+    /// `set_duty` ends in `while events_seqend == 0 {}` — a genuine busy-wait,
+    /// in thread mode, for a DMA sequence that loads at the end of a PWM period.
+    /// Three of them at the old `Div16` prescaler was **~765 µs of spinning per
+    /// frame**, thirty times a second: about 2% of all CPU, in a firmware whose
+    /// own history (`ISSUES.md` §3) is a cooperative executor being starved by
+    /// code that never yielded.
+    ///
+    /// `set_all_duties` is one DMA transfer and one wait, and `Div1` makes that
+    /// wait 15.9 µs instead of 255 µs — together roughly fifty times less. The
+    /// fourth channel has no pin (`new_3ch`), so its value goes nowhere.
     fn write(&mut self, colour: Rgb) {
-        self.pwm.set_duty(0, DutyCycle::normal(colour.r as u16));
-        self.pwm.set_duty(1, DutyCycle::normal(colour.g as u16));
-        self.pwm.set_duty(2, DutyCycle::normal(colour.b as u16));
+        self.pwm.set_all_duties([
+            DutyCycle::normal(colour.r as u16),
+            DutyCycle::normal(colour.g as u16),
+            DutyCycle::normal(colour.b as u16),
+            DutyCycle::normal(0),
+        ]);
     }
 }
 

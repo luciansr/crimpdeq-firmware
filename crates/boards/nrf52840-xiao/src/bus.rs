@@ -124,9 +124,51 @@ pub type Spi = embedded_hal_bus::spi::ExclusiveDevice<
     embassy_nrf::gpio::Output<'static>,
     Delay,
 >;
-/// The converter's data-ready line.
+/// The converter's data-ready line, as an interrupt-backed wait.
+///
+/// A [`Drdy`] rather than a bare `Input` because polling a level is the wrong
+/// tool on a controller that has GPIOTE. At 350 SPS a 50 us poll is twenty timer
+/// wakeups per sample; at 1000 SPS it is twenty thousand a second, all of them
+/// to notice an edge the hardware could have delivered. `crimpdeq-core` keeps
+/// the portable polling implementation for its host tests.
 #[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
-pub type Drdy = embassy_nrf::gpio::Input<'static>;
+pub struct Drdy {
+    pin: embassy_nrf::gpio::Input<'static>,
+}
+
+#[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
+impl Drdy {
+    /// Wrap the converter's active-low ready pin.
+    pub fn new(pin: embassy_nrf::gpio::Input<'static>) -> Self {
+        Self { pin }
+    }
+}
+
+#[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
+impl crimpdeq_core::sensor::ready::DataReady for Drdy {
+    /// GPIOTE waits are infallible, so there is no error to report.
+    type Error = core::convert::Infallible;
+
+    async fn wait_ready(&mut self, attempts: usize) -> Result<bool, Self::Error> {
+        // Level first, edge second. A conversion completed while the caller was
+        // busy has already pulled DRDY low, and an edge wait would then block
+        // until the *next* one — losing a sample per late poll, silently,
+        // because counter-derived timestamps stay perfectly spaced through it.
+        if self.pin.is_low() {
+            return Ok(true);
+        }
+
+        // Bounded, so a converter that is absent or unpowered reports a timeout
+        // instead of parking the measurement task forever. Each attempt is one
+        // conversion period at the slowest rate offered.
+        let budget = embassy_time::Duration::from_micros(
+            crimpdeq_core::sensor::ready::POLL_INTERVAL_US as u64 * attempts as u64,
+        );
+        Ok(embassy_time::with_timeout(budget, self.pin.wait_for_low())
+            .await
+            .is_ok())
+    }
+}
 
 /// A converter on SPI with a data-ready pin, plus its calibration store.
 #[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
