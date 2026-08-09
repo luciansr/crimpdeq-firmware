@@ -73,6 +73,24 @@ level" and that production builds were "byte-identical — the substitution is
 behind `cfg`". Neither was true: there is no `warn!` anywhere in that path, and
 the gate is a value, not a `#[cfg]`.
 
+### 1c. `Shutdown` (`0x6E`) does not power the device off — *deliberate deviation*
+
+The spec defines `0x6E` as a shutdown command and a client is entitled to send
+it. app.crimpdeq.com sends it as **disconnect cleanup**, so obeying it literally
+means closing a browser tab powers the device down — and since System OFF here
+arms no wake source, it stays down until a power cycle.
+
+By default this firmware treats `0x6E` as "stop measuring and go idle". The idle
+timeout can still reach System OFF, so a device genuinely left alone still sleeps;
+what no longer happens is a device sleeping because its client went away.
+
+`app::sleep::Policy::shutdown_command_powers_off` restores the literal behaviour
+for a build with no physical power switch. Full reasoning in
+[`ISSUES.md`](../../ISSUES.md) §1.
+
+An app that sends `0x6E` and expects the device to disappear will instead find it
+still advertising. No app is known to depend on that.
+
 ### 2. Idle timeout is 4 minutes, not 10 — *behavioural*
 
 The spec documents a 10-minute auto-shutdown. `IDLE_TIMEOUT_MS` is 4 minutes. An

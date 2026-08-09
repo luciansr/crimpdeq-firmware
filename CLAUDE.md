@@ -623,6 +623,28 @@ driver's default factor logs `UNCALIBRATED` at boot and reports kilograms scaled
 from an assumed cell — plausible numbers, uniformly wrong, and nothing downstream
 can tell.
 
+### Unused drivers already cost nothing — measured
+
+`crimpdeq-core` declares all three sensor modules unconditionally, which looks
+like every image carries every driver. It does not. The drivers are generic over
+their bus, so a driver that is never instantiated is never monomorphised and no
+code is emitted for it. Read out of the ELF symbol table:
+
+| Build | `.text` + `.rodata` + `.data` | hx711 | ads1220 | nau7802 | ws2812 |
+| ----- | ----: | ----: | ----: | ----: | ----: |
+| `sensor-hx711,status-led-onboard` | 175,232 | 854 B | **0** | **0** | **0** |
+| `sensor-ads1220,ads-rate-350,status-led-onboard` | 180,460 | **0** | 1,184 B | **0** | **0** |
+| the same, `status-led` (both lights) | 182,172 | — | — | — | 292 B |
+
+So gating the modules behind `sensor-*` features would remove **zero bytes**,
+while adding a feature-matrix dimension that `cargo test` — which needs all three
+drivers compiled to test them — would have to work around. Not worth doing. The
+one thing that *does* show up is the external LED, which is why
+`status-led-external` is a separate feature.
+
+Re-measure with the ELF section and symbol tables rather than the file size:
+the on-disk ELF is ~4 MB and almost all of that is debug info.
+
 Still open and *not* handled by a build flag: a client's `Shutdown` (`0x6E`)
 enters System OFF with no wake source armed, so a routine app disconnect needs a
 power cycle. That is [`ISSUES.md`](ISSUES.md) §1 and a product decision.

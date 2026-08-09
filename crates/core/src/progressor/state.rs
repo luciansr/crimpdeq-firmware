@@ -114,6 +114,17 @@ pub struct DeviceState {
     /// with `env!`. Boot resolves it once and stores it alongside the identity it
     /// belongs with.
     pub app_version: &'static [u8],
+    /// Whether a client's `Shutdown` (`0x6E`) powers the device off.
+    ///
+    /// Build configuration, not runtime state: the firmware publishes
+    /// `app::sleep::Policy::shutdown_command_powers_off` here at boot, next to
+    /// the identity, for the same reason it publishes those — the decision is
+    /// made where the command is applied, and this is the only thing that
+    /// reaches there.
+    ///
+    /// Defaults to `false`, which is a deliberate protocol deviation. See the
+    /// policy field's docs and `ISSUES.md` §1.
+    pub shutdown_command_powers_off: bool,
     /// A test-mode command waiting for the measurement task to apply it.
     #[cfg(feature = "test-mode")]
     pub pending_test_command: Option<crate::progressor::TestCommand>,
@@ -153,6 +164,7 @@ impl DeviceState {
             rfd_epoch: 0,
             device_id: PLACEHOLDER_DEVICE_ID,
             app_version: b"",
+            shutdown_command_powers_off: false,
             #[cfg(feature = "test-mode")]
             pending_test_command: None,
         }
@@ -353,7 +365,15 @@ pub fn process(
             Outcome::Respond(Response::SampleBatteryVoltage(device_state.battery_voltage))
         }
         ControlOpCode::Shutdown => {
-            device_state.request_sleep(SleepReason::ShutdownCommand);
+            if device_state.shutdown_command_powers_off {
+                device_state.request_sleep(SleepReason::ShutdownCommand);
+            } else {
+                // Stop measuring and go idle instead of powering off. The
+                // activity clock is already reset by the caller — `Shutdown`
+                // counts as activity — so the idle timeout starts a fresh window
+                // from here and is still able to reach System OFF on its own.
+                device_state.stop_measurement(now_ms);
+            }
             Outcome::Handled
         }
         // Test mode needs the sensor, which the measurement task owns, so the
@@ -719,12 +739,38 @@ mod tests {
         assert_eq!(state, before);
     }
 
+    /// ISSUES.md section 1: app.crimpdeq.com sends `0x6E` as disconnect cleanup,
+    /// so obeying it literally means closing a browser tab powers the device
+    /// down — and System OFF here arms no wake source, so it stays down.
+    ///
+    /// The default is therefore to stop measuring and go idle. The idle timeout
+    /// can still reach System OFF, so this defers the decision to a device that
+    /// has genuinely been left alone rather than one whose client went away.
     #[test]
-    fn shutdown_requests_sleep_with_its_own_reason() {
-        // ISSUES.md section 1: app.crimpdeq.com sends this as disconnect
-        // cleanup, so the reason has to survive to the log that explains why a
-        // device the user did not switch off is unreachable.
+    fn shutdown_stops_the_run_and_goes_idle_by_default() {
         let mut state = DeviceState::new();
+        state.start_measurement(0);
+        assert_eq!(state.measurement_status, MeasurementTaskStatus::Enabled);
+
+        assert_eq!(
+            apply(&mut state, ControlOpCode::Shutdown, 100),
+            Outcome::Handled
+        );
+        assert_eq!(state.measurement_status, MeasurementTaskStatus::Disabled);
+        assert_eq!(
+            state.sleep_state,
+            SleepState::Awake,
+            "a disconnect must not power the device off"
+        );
+    }
+
+    /// The literal-protocol build, for a device with no physical switch. The
+    /// reason has to survive to the log that explains why a device the user did
+    /// not switch off is unreachable.
+    #[test]
+    fn shutdown_requests_sleep_when_the_build_obeys_it() {
+        let mut state = DeviceState::new();
+        state.shutdown_command_powers_off = true;
         assert_eq!(
             apply(&mut state, ControlOpCode::Shutdown, 0),
             Outcome::Handled

@@ -409,12 +409,31 @@ mod tests {
 
     // -- protocol behaviour reaching the state -----------------------------
 
+    /// ISSUES.md section 1: app.crimpdeq.com sends this as disconnect cleanup.
+    /// By default it stops the run and leaves the device awake — a client going
+    /// away is not a user asking to power down.
     #[test]
-    fn shutdown_reaches_the_sleep_state() {
-        // ISSUES.md section 1: app.crimpdeq.com sends this as disconnect
-        // cleanup, and the device becomes unreachable. Whatever is decided about
-        // that, this is where it arrives.
+    fn shutdown_stops_the_run_without_powering_off() {
         let harness = Harness::new();
+        harness.handle(&write(ControlOpCode::StartMeasurement, &[]));
+        harness.handle(&write(ControlOpCode::Shutdown, &[]));
+        assert_eq!(
+            harness.state.with(|state| state.sleep_state),
+            SleepState::Awake
+        );
+        assert_eq!(
+            harness.state.with(|state| state.measurement_status),
+            crate::progressor::state::MeasurementTaskStatus::Disabled
+        );
+    }
+
+    /// And still reaches the sleep state on a build that obeys it literally.
+    #[test]
+    fn shutdown_reaches_the_sleep_state_when_the_build_obeys_it() {
+        let harness = Harness::new();
+        harness
+            .state
+            .with_mut(|state| state.shutdown_command_powers_off = true);
         harness.handle(&write(ControlOpCode::Shutdown, &[]));
         assert_eq!(
             harness.state.with(|state| state.sleep_state),

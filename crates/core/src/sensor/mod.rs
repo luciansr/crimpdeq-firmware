@@ -156,6 +156,37 @@ impl<T: LoadCell> Sensor for T {}
 mod tests {
     use super::assemble_i24;
 
+    /// The two front ends span the same differential range, which is why they
+    /// can share a calibration factor fitted against one cell.
+    ///
+    /// ```text
+    /// HX711 at gain 64:      FS = +-0.5 * AVDD / 64  = +-AVDD/128
+    /// ADS1220 at gain 128:   FS = +-VREF / 128       = +-AVDD/128
+    /// ```
+    ///
+    /// This lives here rather than in either driver on purpose. It is a claim
+    /// about *both*, so putting it in one would make that driver reference the
+    /// other for no reason a production image benefits from — and each driver
+    /// writes its own constant out rather than borrowing its neighbour's.
+    ///
+    /// Change either gain and the equality stops holding. That failure is worth
+    /// catching here because it is invisible everywhere else: every reported
+    /// weight stays perfectly plausible and merely scales.
+    #[test]
+    fn both_front_ends_span_the_same_range_and_so_share_a_factor() {
+        let hx711_span = 0.5 / super::hx711::GainMode::A64.amplification() as f32;
+        let ads1220_span = 1.0 / 128.0; // `Gain::X128`, every ADS1220 `CONFIG`.
+        assert!(
+            (hx711_span - ads1220_span).abs() < 1e-9,
+            "HX711 spans {hx711_span} of excitation, ADS1220 spans {ads1220_span}"
+        );
+        assert_eq!(
+            super::hx711::DEFAULT_CALIBRATION_FACTOR,
+            super::ads1220::DEFAULT_CALIBRATION_FACTOR,
+            "equal spans against one cell must give one factor"
+        );
+    }
+
     #[test]
     fn assemble_i24_sign_extends() {
         assert_eq!(assemble_i24([0x12, 0x34, 0x56]), 0x0012_3456);

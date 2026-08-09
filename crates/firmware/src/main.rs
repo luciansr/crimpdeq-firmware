@@ -222,6 +222,9 @@ async fn main(spawner: Spawner) -> ! {
     STATE.with_mut(|state| {
         state.device_id = parts.device_id;
         state.app_version = env!("DEVICE_VERSION_NUMBER").as_bytes();
+        // Build configuration, published where the command is applied. See
+        // `SLEEP_POLICY` and `ISSUES.md` §1.
+        state.shutdown_command_powers_off = SLEEP_POLICY.shutdown_command_powers_off;
     });
 
     spawner.spawn(measurement_task(parts.channels, load_cell).unwrap());

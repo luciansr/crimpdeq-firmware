@@ -24,7 +24,7 @@ probe-rs run --chip esp32c3 --no-location \
 
 ---
 
-## 1. A client's Shutdown command strands the device — *confirmed, high impact*
+## 1. A client's Shutdown command strands the device — *fixed, and configurable*
 
 **Symptom.** Disconnecting from an app makes the device vanish: no BLE
 advertising, and on a USB-attached board no debug probe either. Only unplugging
@@ -54,13 +54,31 @@ flipping it is the power cycle. It is still surprising that a routine app
 disconnect requires physically touching the hardware before the device can be
 used again.
 
-**Suggested fixes**, in increasing order of behaviour change:
+**Fixed, by option 3 below.** `app::sleep::Policy::shutdown_command_powers_off`
+decides what `0x6E` means, and it defaults to **false**: the command stops any
+measurement and leaves the device idle, and only the idle timeout can still reach
+System OFF. The firmware publishes the policy into `DeviceState` at boot, next to
+the identity, because the decision is made where the command is applied.
 
-1. Arm a timer wake source so the device can return on its own.
+The reasoning is that **a disconnect is not a user asking to power down.** On a
+device with a physical switch — which is the intended build — the user already
+has an unambiguous power-off affordance, and one that gives genuinely zero draw
+rather than System OFF's residual microamps. Letting a closing browser tab reach
+System OFF buys nothing and costs a device that appears broken.
+
+This is a deliberate deviation from the published protocol, so the literal
+behaviour is still available: `Policy::PRODUCTION_OBEYING_SHUTDOWN`, for a build
+with no physical switch where `0x6E` is the user's only way to power down.
+
+**The options considered**, in increasing order of behaviour change:
+
+1. Arm a timer or GPIO wake source so the device can return on its own. Still
+   worth doing on its own merits — it would make the idle timeout recoverable
+   too, which nothing here addresses.
 2. Do not deep-sleep while USB is attached — the bench case, where the cost is
    highest and the battery saving is zero.
 3. Treat `0x6E` as "stop measuring and idle" rather than "power off", and let only
-   the idle timeout reach deep sleep.
+   the idle timeout reach deep sleep. **This is what shipped.**
 
 **Confirmed present on nRF52840**, by reading the port rather than by capture.
 `BoardPower::power_off` (`crates/boards/nrf52840-xiao/src/ports.rs`) writes
