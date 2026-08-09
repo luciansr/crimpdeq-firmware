@@ -703,12 +703,44 @@ default build is XIAO nRF52840 + HX711 + both status LEDs.
    GPIOs, and leaving it out meant the *default* sensor was the only one with no
    host coverage. Host tests 288 -> 314.
 
+8. **`refactor/controller-layers`, continued** — accuracy, turbo, and one light
+   per light. Seven commits, all host-verified, **none of them yet run on
+   hardware**:
+
+   - **`fix(battery)`** — the divider was passed as the integer `3`, but the
+     XIAO's is 1 MΩ/510 kΩ = 1510/510 = 2.96078, so every reading came out
+     **1.32% high** and the low-battery cutoff fired at a true 3257 mV. The
+     conversion now takes the two resistors, which makes the defect
+     unrepresentable. Also 4096 rather than 4095 for the SAADC's full scale,
+     `Time::_40US` (the divider's ~338 kΩ source impedance needs ≥20 µs and
+     embassy defaults to 10, so every reading was biased *low*), and the offset
+     calibration that was never called.
+   - **`docs(ads1220)`** — REFP0, REFN0, AVDD, CLK and the cell's own four wires
+     appeared nowhere in `docs/`, while the driver hard-requires an external
+     ratiometric reference.
+   - **`feat(ads1220)`** — turbo mode at **350 SPS, reported 1:1**.
+   - **`feat(calibration)`** — per-driver default factors; the ADS1220's is
+     derived rather than inherited, and a board on a default now says so at boot.
+   - **`refactor(led)`** — one `RgbTarget` per light, each with its own
+     brightness.
+   - **`perf`** — removed ~765 µs/frame of LED busy-wait and made the ADS1220's
+     DRDY wait a port so the board can use GPIOTE.
+   - **`fix`** — `flush_partial` dropped its eviction count on the floor.
+
+   Host tests 314 -> 333.
+
 ## Current state, open defects and open questions
 
 Branch `refactor/controller-layers` carries the controller/application split and is
-**committed** (not pushed). Host tests: **314** in `crates/core` plus **9** in
-`crates/layering`; all fifteen firmware configurations build and are clippy clean
+**committed** (not pushed). Host tests: **333** in `crates/core` plus **9** in
+`crates/layering`; all eighteen firmware configurations build and are clippy clean
 at `-D warnings`, and both bench binaries build (they did not, until now).
+
+**Everything in step 8 above is host-verified only.** The battery arithmetic, the
+350 SPS turbo configuration, the per-light brightness split and the GPIOTE DRDY
+wait have not been on a board. The bench steps that would settle them are the
+ones no automated suite can stand in for: a known voltage on BAT against the
+`SAADC battery raw` debug line, and an ADS1220 actually wired up.
 
 The refactor landed in six steps, each committed on its own and each gated on
 hardware at 25/25 with **no HIL test edited** — which is what makes "behaviour
@@ -895,6 +927,34 @@ every PWM sequence word had the polarity bit clear, so the external WS2812's
 data line sat high and never latched, and the onboard RGB drove every channel
 to its complement. The external LED now cycles correctly under `led-self-test`
 and the onboard channels light the colour they are asked for.
+
+### The bench work this branch now needs
+
+All of step 8 is host-verified only. In the order that unblocks the most:
+
+1. **The battery arithmetic, against a known voltage.** No LiPo required and a
+   bench supply is *better*: unplug USB, feed the BAT pads 4.20 / 3.70 / 3.20 V,
+   and compare a meter against `SAADC battery raw: N` (`DEFMT_LOG=debug`, or the
+   USB console) and what `cargo run -p crimpdeq-hil -- info` reports. 3.20 V also
+   exercises the low-battery warning, which a real pack cannot reach without
+   hours of discharging. Build **without** `test-mode`, or stay above 2000 mV —
+   below that a bench build substitutes 4100 mV and you are measuring the
+   substitution. Agreement within ~1% closes it out; a consistent offset means
+   the acquisition time is still short or the fitted resistors differ from the
+   published pair.
+2. **The ADS1220 at 350 SPS turbo**, following
+   [`docs/hardware/ads1220.md`](docs/hardware/ads1220.md). Bring up at
+   `ads-rate-90` first. `measure --seconds 10 --settle-ms 0` should report
+   350.00 Hz, 21 samples/packet and a first timestamp of 1428 µs.
+3. **Both lights, on the four feature combinations**, with `led-self-test` and
+   then an onboard-only firmware image.
+4. **That the battery read still does not disturb BLE.** It does not today —
+   `Saadc::sample()` suspends on the END interrupt and the SAADC IRQ sits below
+   MPSL's — but the LED busy-wait fix changes the only real spin in that path, so
+   it is worth one `fast` run (1000 → 1000 Hz, ~45 notifications/s, the least
+   tolerant configuration) before and after. Shorten
+   `app::battery::SAMPLE_INTERVAL_MS` to 2000 for the run and any perturbation
+   shows up on a 2 s period.
 
 ### Deferred, and why — pick these up next
 
