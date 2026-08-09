@@ -1,9 +1,11 @@
 # Known issues
 
 > These captures and commands describe the original XIAO ESP32-C3 target. The
-> `controller/nrf52840` port keeps the protocol behavior, but its System OFF and
-> external-SWD behavior must be revalidated before carrying these hardware
-> conclusions over unchanged.
+> `controller/nrf52840` port keeps the protocol behavior, and its System OFF
+> behaviour has since been **checked against the code and carries over
+> unchanged** — see §1. External-SWD behaviour still differs: this board has no
+> probe attached, so the recovery route is the factory bootloader over USB
+> (`cargo run -p crimpdeq-hil --bin flash`), not SWD.
 
 Defects found while validating the firmware against real clients, written up so
 each can be raised upstream on its own. Every claim below is backed by a capture
@@ -59,6 +61,15 @@ used again.
    highest and the battery saving is zero.
 3. Treat `0x6E` as "stop measuring and idle" rather than "power off", and let only
    the idle timeout reach deep sleep.
+
+**Confirmed present on nRF52840**, by reading the port rather than by capture.
+`BoardPower::power_off` (`crates/boards/nrf52840-xiao/src/ports.rs`) writes
+`POWER.SYSTEMOFF` and then parks in `wfe` forever. **No wake source is armed
+anywhere in the tree** — no GPIO `SENSE`, no `DETECT`, no LPCOMP, no NFC field
+wake; grepping the board crate for any of them finds nothing. So the ESP32-C3
+conclusion carries over exactly, and this board is *worse* off in one respect:
+there is no SWD probe attached, so the only recovery is the reset button or the
+factory bootloader over USB.
 
 **Related:** [`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) §2b.
 Predates the current work (`52ca39e`).

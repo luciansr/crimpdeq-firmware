@@ -234,7 +234,6 @@ async fn main(spawner: Spawner) -> ! {
     // separates "a task never started" from "a task started and ate the
     // executor", which look identical from outside.
     usb_diag::set_stage(usb_diag::Stage::TasksSpawned);
-    usb_diag::set_stage(usb_diag::Stage::LedStarted);
 
     // Initialization is complete: disarm hang detection so the next reset boots
     // the application rather than safe mode.

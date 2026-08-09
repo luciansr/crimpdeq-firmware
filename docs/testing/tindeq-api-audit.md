@@ -56,11 +56,22 @@ that is what went to the app, which showed a dead battery — an app that gates
 "start measurement" on battery level then refuses to measure, and the device looks
 broken for a reason unrelated to anything under test.
 
-`test-mode` builds substitute **4100 mV** for any reading below 2000 mV, logged at
-`warn` level. A test-mode board with a real pack still reports the real pack, and
-production builds are byte-identical — the substitution is behind `cfg`.
+`test-mode` builds substitute **4100 mV** for any reading below 2000 mV. A
+test-mode board with a real pack still reports the real pack.
 `the_reported_battery_does_not_look_flat_to_an_app` asserts it from the BLE side,
 against an app's threshold rather than the firmware's constant.
+
+The gate is a runtime `Policy` field (`app::battery::Policy::BENCH` versus
+`PRODUCTION`), selected by `cfg!(feature = "test-mode")` in
+`crates/firmware/src/main.rs` — an *expression*, so the branch is compiled and
+const-folded rather than `#[cfg]`-ed away. That is deliberate, and the comment
+above the constant says why: `#[cfg]` blocks inside the loops were the one place
+no host test could reach.
+
+An earlier version of this section claimed the substitution was "logged at `warn`
+level" and that production builds were "byte-identical — the substitution is
+behind `cfg`". Neither was true: there is no `warn!` anywhere in that path, and
+the gate is a value, not a `#[cfg]`.
 
 ### 2. Idle timeout is 4 minutes, not 10 — *behavioural*
 

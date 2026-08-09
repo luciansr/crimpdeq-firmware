@@ -42,6 +42,7 @@ pub trait PacketSink {
     ///
     /// A full control queue means several commands went unanswered, which is
     /// pathological rather than routine; the caller reports it.
+    #[must_use = "the return value is `true` when the response was DROPPED, not sent"]
     fn try_send_response(&self, response: Response<'_>) -> bool;
 
     /// Queue a batch of measurements without ever waiting.
@@ -49,6 +50,13 @@ pub trait PacketSink {
     /// Returns `true` if a packet had to be discarded to make room. Callers
     /// count that rather than ignoring it: a drop is the only on-device evidence
     /// that the link could not keep up with the configured report rate.
+    ///
+    /// `#[must_use]` because ignoring it is not hypothetical — `flush_partial`
+    /// did, so a run's last packet could be evicted without being counted, and
+    /// the end of a run is exactly when the queue is most likely to be full.
+    /// The wording is deliberate too: `true` means **dropped**, which is the
+    /// opposite of what a bare `if sink.try_send(..)` reads like.
+    #[must_use = "the return value is `true` when a packet was DROPPED, not sent"]
     fn try_send_measurement(&self, samples: &[(f32, u32)]) -> bool;
 
     /// Discard everything queued.

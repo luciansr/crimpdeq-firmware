@@ -594,6 +594,39 @@ test that no operational state can ever collide with the test-mode magenta.
 Brightness is capped at 24/255 by default (~2–3 mA); the LED is blanked before deep
 sleep, which is why "off" and "stranded in deep sleep" look the same.
 
+## Building for production
+
+The default feature set is a **bring-up** configuration, not a shipping one. Two
+of its features cost real battery life and neither is wanted on a sealed device:
+
+```bash
+cd crates/firmware
+cargo build --release --no-default-features \
+  --features board-xiao-nrf52840,sensor-ads1220,ads-rate-350,status-led-onboard
+```
+
+What that leaves out, and why:
+
+- **`usb-diag`.** It holds HFXO on for USBD, which is by far the largest
+  avoidable draw in the image — bigger than the LED and the battery divider
+  combined. It is default-on because this board has no USB Serial/JTAG peripheral
+  and no SWD probe attached, so it is currently the *only* way to see what the
+  firmware is doing; dropping it from `default` while the port is still being
+  brought up would take the one diagnostic channel with it. Drop it per-build
+  instead, and only once a configuration has been validated with it on.
+- **`status-led-external`.** Nothing breaks with the WS2812 feature on and no LED
+  fitted, but the image carries the encoder, holds PWM0, and drives D6 at 800 kHz
+  into open air 30 times a second.
+
+Also check before shipping: the device must be **calibrated**. A board on its
+driver's default factor logs `UNCALIBRATED` at boot and reports kilograms scaled
+from an assumed cell — plausible numbers, uniformly wrong, and nothing downstream
+can tell.
+
+Still open and *not* handled by a build flag: a client's `Shutdown` (`0x6E`)
+enters System OFF with no wake source armed, so a routine app disconnect needs a
+power cycle. That is [`ISSUES.md`](ISSUES.md) §1 and a product decision.
+
 ## Hardware / wiring
 
 Connection manuals (LiPo + XIAO nRF52840 + ADC + load cell) live

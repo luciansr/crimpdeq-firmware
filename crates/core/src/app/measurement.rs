@@ -493,11 +493,20 @@ impl<L: Sensor, S: StateCell, K: PacketSink, D: DelayNs, const N: usize>
     }
 
     /// Send whatever partial batch the last run left behind.
+    ///
+    /// The eviction result is checked here exactly as it is on the hot path.
+    /// It used to be discarded, so a queue full enough to evict this packet
+    /// reported one fewer drop than actually happened — and the last packet of a
+    /// run is precisely when the queue is most likely to be full. ISSUES.md §5
+    /// is what an under-reporting drop counter costs: a device shedding 15% of
+    /// its output while its own diagnostics said nothing.
     fn flush_partial(&mut self) -> Step {
         if !self.pipeline.has_batch() {
             return Step::Idle;
         }
-        self.sink.try_send_measurement(self.pipeline.batch());
+        if self.sink.try_send_measurement(self.pipeline.batch()) {
+            self.pipeline.record_drop();
+        }
         self.pipeline.clear_batch();
         Step::FlushedPartial
     }
@@ -1340,6 +1349,36 @@ mod tests {
             assert_eq!(
                 harness.sink.measurements(),
                 vec![vec![(0.0, 6_250), (1.0, 18_750), (2.0, 31_250)]]
+            );
+        }
+
+        /// A run's final partial packet is exactly when the queue is most likely
+        /// to be full, and its eviction used to be discarded — `flush_partial`
+        /// called `try_send_measurement` and threw the result away, so the run
+        /// reported one fewer drop than it suffered.
+        ///
+        /// ISSUES.md §5 is what an under-reporting drop counter costs: a device
+        /// shedding 15% of its output while its own diagnostics said nothing.
+        #[test]
+        fn a_flushed_partial_batch_that_is_evicted_still_counts_as_a_drop() {
+            let harness = Harness {
+                sink: TestSink::with_capacity(0),
+                ..Harness::new()
+            };
+            harness.state.with_mut(|state| state.start_measurement(0));
+            let mut measurement = harness.measurement(Policy::BENCH);
+            drive(&mut measurement, 1);
+            drive(&mut measurement, 3); // three samples: a partial batch of five
+
+            harness.state.with_mut(|state| state.stop_measurement(10));
+            assert_eq!(drive(&mut measurement, 1)[0], Step::FlushedPartial);
+
+            // Reported on the next run's first step, like every other drop.
+            harness.state.with_mut(|state| state.start_measurement(200));
+            assert_eq!(
+                drive(&mut measurement, 1)[0],
+                Step::StartedRun(1),
+                "the evicted partial packet must be counted"
             );
         }
 

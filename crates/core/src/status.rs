@@ -70,8 +70,19 @@ pub enum DeviceStatus {
     Fault,
 }
 
-/// Below this the battery is reported as low, in millivolts.
-pub const LOW_BATTERY_MV: u32 = 3500;
+/// Below this the *indicator* shows a low battery, in millivolts.
+///
+/// **Not the same number as [`crate::battery::LOW_BATTERY_MV`]**, and the
+/// difference is deliberate: that one is 3300 mV and is where the firmware emits
+/// the protocol's low-power warning and then powers the device off. This one is
+/// 200 mV higher so the light says "nearly empty" while there is still something
+/// to say it about — a warning that arrives at the same instant as the shutdown
+/// is not a warning.
+///
+/// Both were called `LOW_BATTERY_MV`, in one crate, with no cross-reference
+/// either way. Renamed rather than unified, because unifying them is the wrong
+/// fix — see the test below, which pins this one *above* the other.
+pub const INDICATOR_LOW_BATTERY_MV: u32 = 3500;
 
 /// What the indicator needs to know about the device, and nothing more.
 ///
@@ -135,7 +146,7 @@ impl DeviceStatus {
         if snapshot.sleeping {
             return None;
         }
-        Some(if snapshot.battery_mv < LOW_BATTERY_MV {
+        Some(if snapshot.battery_mv < INDICATOR_LOW_BATTERY_MV {
             DeviceStatus::LowBattery
         } else if snapshot.measuring {
             DeviceStatus::Measuring {
@@ -319,7 +330,7 @@ mod tests {
         );
         assert_eq!(
             DeviceStatus::from_snapshot(StatusSnapshot {
-                battery_mv: LOW_BATTERY_MV - 1,
+                battery_mv: INDICATOR_LOW_BATTERY_MV - 1,
                 ..awake()
             }),
             Some(DeviceStatus::LowBattery)
@@ -362,7 +373,7 @@ mod tests {
     fn the_low_battery_threshold_is_exclusive_at_the_boundary() {
         assert_eq!(
             DeviceStatus::from_snapshot(StatusSnapshot {
-                battery_mv: LOW_BATTERY_MV,
+                battery_mv: INDICATOR_LOW_BATTERY_MV,
                 ..awake()
             }),
             Some(DeviceStatus::Advertising),
@@ -375,7 +386,19 @@ mod tests {
         // A single-cell LiPo falls off a cliff below ~3.3 V, so the warning has
         // to arrive with usable charge left — and below the ~3.7 V nominal, or
         // it would fire on a healthy pack.
-        assert!((3_400..3_700).contains(&LOW_BATTERY_MV));
+        assert!((3_400..3_700).contains(&INDICATOR_LOW_BATTERY_MV));
+    }
+
+    /// The light must warn *before* the firmware powers the device off, or the
+    /// warning arrives at the same instant as the shutdown and tells nobody
+    /// anything. This is the relationship the two same-named constants used to
+    /// leave implicit.
+    #[test]
+    fn the_indicator_warns_before_the_protocol_shuts_the_device_down() {
+        assert!(
+            INDICATOR_LOW_BATTERY_MV > crate::battery::LOW_BATTERY_MV,
+            "the LED must warn above the shutdown threshold"
+        );
     }
 
     #[test]

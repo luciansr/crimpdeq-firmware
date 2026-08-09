@@ -144,7 +144,16 @@ pub enum Stage {
     SensorsInit = 8,
     SensorsReady = 9,
     TasksSpawned = 10,
-    LedStarted = 11,
+    // 11 was `LedStarted`, removed. It was set unconditionally on the line after
+    // `TasksSpawned`, with nothing in between, so it could never be the stage a
+    // boot stopped at for any reason `TasksSpawned` did not already cover — and
+    // its description claimed the advertising loop had been reached. A checkpoint
+    // that cannot distinguish anything is worse than no checkpoint, because it is
+    // read as if it can. This repo has lost a session to exactly that.
+    //
+    // The number is left retired rather than reused: the retained record and the
+    // flash journal store a bare `u8`, and shifting `Advertising` down would make
+    // the first boot after an upgrade misreport the previous one.
     Advertising = 12,
 }
 
@@ -160,8 +169,11 @@ impl Stage {
             7 => Self::HostWindow,
             8 => Self::SensorsInit,
             9 => Self::SensorsReady,
-            10 => Self::TasksSpawned,
-            11 => Self::LedStarted,
+            // 11 is the retired `LedStarted`. Decoded as `TasksSpawned` rather
+            // than falling through to `Reset`, so a record written by an older
+            // firmware still describes something true instead of claiming the
+            // board died before the HAL came up.
+            10 | 11 => Self::TasksSpawned,
             12 => Self::Advertising,
             _ => Self::Reset,
         }
@@ -184,8 +196,7 @@ impl Stage {
             Self::HostWindow => "initializing the sensor and battery ADC",
             Self::SensorsInit => "finishing sensor and battery ADC setup",
             Self::SensorsReady => "spawning the measurement, battery and sleep tasks",
-            Self::TasksSpawned => "starting the status LED task",
-            Self::LedStarted => "entering the advertising loop",
+            Self::TasksSpawned => "entering the advertising loop",
             Self::Advertising => "running normally",
         }
     }
