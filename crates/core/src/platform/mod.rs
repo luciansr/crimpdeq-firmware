@@ -23,11 +23,13 @@
 //! [`crate::sensor::LoadCell`] is already used.
 
 mod indicator;
+mod light;
 mod link;
 mod power;
 mod sink;
 
 pub use indicator::{Indicator, NoIndicator};
+pub use light::{Fanout, Lights, RgbTarget};
 pub use link::Link;
 pub use power::{BatterySensor, PowerControl};
 pub use sink::PacketSink;

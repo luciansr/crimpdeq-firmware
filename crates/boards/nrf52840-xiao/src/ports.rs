@@ -7,8 +7,6 @@
 
 use core::cell::RefCell;
 
-#[cfg(feature = "status-led")]
-use crimpdeq_core::{platform::Indicator, status::DeviceStatus};
 use crimpdeq_core::{
     platform::{BatterySensor, Clock, PacketSink, PowerControl, StateCell},
     progressor::{Response, state::DeviceState},
@@ -215,31 +213,34 @@ impl PowerControl for BoardPower {
     }
 }
 
-/// Both RGB indicators, as the application's status display.
-#[cfg(feature = "status-led")]
-impl Indicator for crate::status_led::StatusLed<'static> {
-    async fn show(&mut self, status: DeviceStatus) {
-        self.update(status).await;
-    }
-
-    async fn off(&mut self) {
-        crate::status_led::StatusLed::off(self).await;
-    }
-
-    fn refresh_hz(&self) -> u32 {
-        crate::status_led::REFRESH_HZ
-    }
-}
-
 /// Whatever this board shows status on.
 ///
-/// `#[embassy_executor::task]` needs a concrete type, so the choice is made once
-/// here rather than at every call site. A build without the LED gets
-/// [`NoIndicator`], which is zero-sized and whose methods are empty — the
-/// application runs the same loop either way and the linker drops what it would
-/// have called.
-#[cfg(feature = "status-led")]
-pub type BoardIndicator = crate::status_led::StatusLed<'static>;
-/// Whatever this board shows status on. See the `status-led` variant.
-#[cfg(not(feature = "status-led"))]
+/// Four cases, resolved to one concrete type because
+/// `#[embassy_executor::task]` needs one and async trait methods are not
+/// object-safe. Each light is an independent [`RgbTarget`] with its own
+/// brightness; `Lights` does the status→colour mapping and the test-mode
+/// overlay, both host-tested in `crimpdeq-core`, and `Fanout` drives two lights
+/// from one status. A build with no light at all gets [`NoIndicator`], which is
+/// zero-sized with empty methods — the application runs the same loop either way
+/// and the linker drops what it would have called.
+///
+/// Same pattern as `bus.rs` and the binary's `sensor.rs`: a `cfg` cascade of
+/// type aliases, because the alias has to stay concrete somewhere.
+#[cfg(all(feature = "status-led-onboard", feature = "status-led-external"))]
+pub type BoardIndicator = crimpdeq_core::platform::Lights<
+    crimpdeq_core::platform::Fanout<
+        crate::onboard_light::OnboardRgbLight<'static>,
+        crate::ws2812_light::Ws2812Light<'static>,
+    >,
+>;
+/// The production configuration: the XIAO's built-in RGB and nothing else.
+#[cfg(all(feature = "status-led-onboard", not(feature = "status-led-external")))]
+pub type BoardIndicator =
+    crimpdeq_core::platform::Lights<crate::onboard_light::OnboardRgbLight<'static>>;
+/// The external WS2812 alone.
+#[cfg(all(feature = "status-led-external", not(feature = "status-led-onboard")))]
+pub type BoardIndicator =
+    crimpdeq_core::platform::Lights<crate::ws2812_light::Ws2812Light<'static>>;
+/// No indicator at all.
+#[cfg(not(any(feature = "status-led-onboard", feature = "status-led-external")))]
 pub type BoardIndicator = crimpdeq_core::platform::NoIndicator;

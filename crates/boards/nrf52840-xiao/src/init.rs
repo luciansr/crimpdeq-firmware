@@ -35,9 +35,9 @@ use embassy_nrf::{
 };
 // Only the safe-mode blink and the host-attach window wait, and both are
 // behind features.
-#[cfg(any(feature = "status-led", feature = "usb-diag"))]
+#[cfg(any(feature = "status-led-onboard", feature = "usb-diag"))]
 use embassy_time::Duration;
-#[cfg(feature = "status-led")]
+#[cfg(feature = "status-led-onboard")]
 use embassy_time::Timer;
 use nrf_mpsl::MultiprotocolServiceLayer;
 use nrf_sdc::SoftdeviceController;
@@ -182,7 +182,7 @@ fn nrf_config() -> NrfConfig {
 /// must not depend on anything normal startup sets up. The two reasons get
 /// different colours so a glance separates "it panicked" from "it hung" — though
 /// the console says so in words, which is the point of having one.
-#[cfg(feature = "status-led")]
+#[cfg(feature = "status-led-onboard")]
 async fn safe_mode_forever(
     red: &mut embassy_nrf::gpio::Output<'_>,
     green: &mut embassy_nrf::gpio::Output<'_>,
@@ -259,7 +259,7 @@ impl Board {
         // Drive the onboard active-low RGB directly during startup. This keeps
         // the diagnostic independent of both PWM drivers and of MPSL's
         // not-yet-ready critical-section implementation.
-        #[cfg(feature = "status-led")]
+        #[cfg(feature = "status-led-onboard")]
         let (mut startup_red, mut startup_green, mut startup_blue) = {
             use embassy_nrf::gpio::{Level, Output, OutputDrive};
 
@@ -341,7 +341,7 @@ impl Board {
         });
         spawner.spawn(mpsl_task(mpsl).unwrap());
         usb_diag::set_stage(usb_diag::Stage::ControllerReady);
-        #[cfg(feature = "status-led")]
+        #[cfg(feature = "status-led-onboard")]
         {
             startup_red.set_high();
             startup_green.set_low();
@@ -437,7 +437,7 @@ impl Board {
                 ),
             }
             diag!("SAFE MODE: send 'dfu' to flash, or 'clear' to try booting again");
-            #[cfg(feature = "status-led")]
+            #[cfg(feature = "status-led-onboard")]
             {
                 safe_mode_forever(
                     &mut startup_red,
@@ -447,7 +447,7 @@ impl Board {
                 )
                 .await
             }
-            #[cfg(not(feature = "status-led"))]
+            #[cfg(not(feature = "status-led-onboard"))]
             {
                 core::future::pending::<()>().await;
                 unreachable!()
@@ -474,7 +474,7 @@ impl Board {
         usb_diag::set_stage(usb_diag::Stage::SensorsInit);
         diag!("boot: GATT server registered, BLE host running");
 
-        #[cfg(feature = "status-led")]
+        #[cfg(feature = "status-led-onboard")]
         {
             startup_green.set_high();
             startup_blue.set_low();
@@ -618,7 +618,7 @@ impl Board {
         usb_diag::set_stage(usb_diag::Stage::SensorsReady);
         diag!("boot: sensor and battery ADC initialized");
 
-        #[cfg(feature = "status-led")]
+        #[cfg(feature = "status-led-onboard")]
         {
             startup_red.set_high();
             startup_green.set_high();
@@ -626,24 +626,38 @@ impl Board {
         }
 
         // Build the status display last, after the startup RGB has been dropped:
-        // both want the same three pins, and the PWM driver cannot claim them
-        // while the plain GPIO handles are alive.
-        #[cfg(feature = "status-led")]
-        let indicator = {
+        // the onboard light wants the same three pins, and the PWM driver cannot
+        // claim them while the plain GPIO handles are alive.
+        #[cfg(feature = "status-led-onboard")]
+        let onboard = {
             drop(startup_red);
             drop(startup_green);
             drop(startup_blue);
-            crate::status_led::StatusLed::new(
-                peripherals.PWM0,
-                pins::status_led_data_pin!(peripherals),
+            crate::onboard_light::OnboardRgbLight::new(
                 peripherals.PWM1,
                 pins::status_led_red_pin!(peripherals),
                 pins::status_led_green_pin!(peripherals),
                 pins::status_led_blue_pin!(peripherals),
-                cfg!(feature = "test-mode"),
             )
         };
-        #[cfg(not(feature = "status-led"))]
+        #[cfg(feature = "status-led-external")]
+        let external = crate::ws2812_light::Ws2812Light::new(
+            peripherals.PWM0,
+            pins::status_led_data_pin!(peripherals),
+        );
+
+        // Test mode is an overlay applied by `Lights`, not a state — see
+        // `crimpdeq_core::platform::light`.
+        #[cfg(all(feature = "status-led-onboard", feature = "status-led-external"))]
+        let indicator = crimpdeq_core::platform::Lights::new(
+            crimpdeq_core::platform::Fanout::new(onboard, external),
+            cfg!(feature = "test-mode"),
+        );
+        #[cfg(all(feature = "status-led-onboard", not(feature = "status-led-external")))]
+        let indicator = crimpdeq_core::platform::Lights::new(onboard, cfg!(feature = "test-mode"));
+        #[cfg(all(feature = "status-led-external", not(feature = "status-led-onboard")))]
+        let indicator = crimpdeq_core::platform::Lights::new(external, cfg!(feature = "test-mode"));
+        #[cfg(not(any(feature = "status-led-onboard", feature = "status-led-external")))]
         let indicator = crimpdeq_core::platform::NoIndicator;
 
         let channels = mk_static!(DataPointChannels, DataPointChannels::new());

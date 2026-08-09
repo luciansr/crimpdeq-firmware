@@ -1,13 +1,23 @@
 # RGB status LEDs
 
-The `status-led` feature drives both indicators from the same status colour model:
+Two indicators, **one cargo feature each**, because each is its own peripheral, its own pins and its own brightness:
 
-| Indicator | Connection | Peripheral |
-| --- | --- | --- |
-| External WS2812-family RGB LED | data to XIAO D6 / P1.11; power to 3V3 and GND | PWM0 + EasyDMA, 800 kHz |
-| XIAO built-in RGB LED | red P0.26, green P0.30, blue P0.06 | PWM1, three channels |
+| Indicator | Feature | Connection | Peripheral | Brightness |
+| --- | --- | --- | --- | --- |
+| XIAO built-in RGB LED | `status-led-onboard` | red P0.26, green P0.30, blue P0.06 | PWM1, three channels | 160/255 |
+| External WS2812-family RGB LED | `status-led-external` | data to XIAO D6 / P1.11; power to 3V3 and GND | PWM0 + EasyDMA, 800 kHz | 24/255 |
+
+`status-led` enables both, and is the historical name. Enabling neither is also valid: `crimpdeq_core::status` is unconditional, so the application uses `platform::NoIndicator` rather than a `#[cfg]` at every call site.
 
 The external LED uses GRB wire order. The built-in LED channels are active-low. Both display the same boot, advertising, connection, measurement, battery, fault, and test-mode colours.
+
+## Which to build
+
+**A production board that fits only the built-in LED should build `status-led-onboard`, not `status-led`.** Nothing breaks if the external feature is on with no LED attached — PWM0 disables itself between frames and the pin idles low — but the image still carries the WS2812 encoder, holds PWM0, and drives an 800 kHz waveform into open air thirty times a second.
+
+The brightness numbers above are why the split matters most. The external LED is capped at 24/255 because an addressable part at full white draws more than the rest of the board put together; the built-in channels are resistor-limited and have no such problem. They shared one cap until the lights became separate types, which meant that on a board with **no external LED fitted**, the only indicator present was dimmed to under a tenth of its range for the sake of a part that was not there.
+
+Each light applies its own brightness inside its own `RgbTarget::show`, so this cannot regress by someone adding a third light.
 
 Power the external LED from **3V3, not 5 V**. The XIAO drives 3.3 V logic, and a WS2812 running at 5 V wants data above 0.7 × VDD = 3.5 V to read a `1` — so a 5 V part sees no valid bits at all and sits in whatever state it powered up in.
 
@@ -36,7 +46,20 @@ cargo run -p crimpdeq-hil --bin flash -- --bin led-self-test
 Three passes of: built-in RGB (red/green/blue/white, no wiring needed), a dark gap, then the external LED through the same PWM0/EasyDMA path and the same encoder the firmware uses. `src/bin/led_self_test.rs`'s module docs carry the diagnosis order for the external LED, each step written so it rules out the next.
 
 ```bash
+# Both lights
 cargo build --release --no-default-features --features board-xiao-nrf52840,sensor-hx711,status-led
+# Production: the built-in LED only
+cargo build --release --no-default-features --features board-xiao-nrf52840,sensor-hx711,status-led-onboard
 ```
 
-The status colour and animation policy lives in `crates/core/src/status.rs`; the wire format is `crates/boards/nrf52840-xiao/src/ws2812.rs`, and the Nordic-specific dual-output driver is `crates/boards/nrf52840-xiao/src/status_led.rs`.
+## Where the code is
+
+| Layer | File | Host-tested |
+| --- | --- | --- |
+| Colours and animation | `crates/core/src/status.rs` | yes |
+| Status → colour, the test-mode overlay, driving one or two lights | `crates/core/src/platform/light.rs` | yes |
+| WS2812 wire format and its polarity assertions | `crates/boards/nrf52840-xiao/src/ws2812.rs` | no — `const` assertions only |
+| The external light | `crates/boards/nrf52840-xiao/src/ws2812_light.rs` | no |
+| The built-in light | `crates/boards/nrf52840-xiao/src/onboard_light.rs` | no |
+
+The dividing line is what a laptop can run. The phase animation and the test-mode overlay used to live in the board's PWM driver, three layers below anything a host test could reach — which is the exact shape of [`ISSUES.md`](../../ISSUES.md) §6, where the heavily tested colour model was innocent and the untested code below it was at fault. They are in `light.rs` now.

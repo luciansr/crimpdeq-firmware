@@ -92,34 +92,36 @@ macro_rules! ads_drdy {
 #[cfg(feature = "sensor-ads1220")]
 pub(crate) use {ads_drdy, spi_cs, spi_miso, spi_mosi, spi_sck};
 
-// External addressable RGB LED data line on D6.
-#[cfg(feature = "status-led")]
+// External addressable RGB LED data line on D6. Gated separately from the
+// onboard channels, so a production board that fits no WS2812 leaves both D6 and
+// PWM0 free rather than driving an 800 kHz waveform into open air.
+#[cfg(feature = "status-led-external")]
 macro_rules! status_led_data_pin {
     ($p:expr) => {
         $p.P1_11
     };
 }
-#[cfg(feature = "status-led")]
+#[cfg(feature = "status-led-external")]
 pub(crate) use status_led_data_pin;
 
 // XIAO built-in active-low RGB LED.
-#[cfg(feature = "status-led")]
+#[cfg(feature = "status-led-onboard")]
 macro_rules! status_led_red_pin {
     ($p:expr) => {
         $p.P0_26
     };
 }
-#[cfg(feature = "status-led")]
+#[cfg(feature = "status-led-onboard")]
 macro_rules! status_led_green_pin {
     ($p:expr) => {
         $p.P0_30
     };
 }
-#[cfg(feature = "status-led")]
+#[cfg(feature = "status-led-onboard")]
 macro_rules! status_led_blue_pin {
     ($p:expr) => {
         $p.P0_06
     };
 }
-#[cfg(feature = "status-led")]
+#[cfg(feature = "status-led-onboard")]
 pub(crate) use {status_led_blue_pin, status_led_green_pin, status_led_red_pin};

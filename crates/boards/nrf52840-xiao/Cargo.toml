@@ -120,11 +120,17 @@ sd-probe = [
     "embassy-executor/platform-cortex-m",
 ]
 
-# External D6 WS2812-family LED plus the XIAO built-in RGB LED. Gates exactly
-# what it names — the PWM drivers and the pins. `crimpdeq_core::status` is
-# unconditional, so a build without this uses `platform::NoIndicator` rather
-# than a `#[cfg]` at every call site.
-status-led = []
+# Status indicators. Each light is its own feature because each is its own
+# peripheral, its own pins and its own brightness — a production board that fits
+# only the onboard RGB should not carry the WS2812 encoder, hold PWM0, or drive
+# D6 at 800 kHz into open air.
+#
+# `status-led` remains as the both-lights alias so existing command lines keep
+# working. A build with neither uses `platform::NoIndicator`, so
+# `crimpdeq_core::status` stays unconditional and no call site needs a `#[cfg]`.
+status-led          = ["status-led-onboard", "status-led-external"]
+status-led-onboard  = [] # XIAO built-in RGB on PWM1 (P0.26 / P0.30 / P0.06).
+status-led-external = [] # WS2812-family LED on PWM0 / D6 / P1.11.
 
 [dependencies]
 crimpdeq-core = { path = "../../core", default-features = false }

@@ -116,6 +116,12 @@ jobs:
           - board-xiao-nrf52840,test-mode,mock-rate-1000,report-rate-40
           # Both RGB indicators in test mode; production LED builds are above.
           - board-xiao-nrf52840,test-mode,status-led
+          # Each light on its own, and neither. Four combinations, because each
+          # resolves `BoardIndicator` to a different concrete type and only a
+          # build proves the cascade covers all of them.
+          - board-xiao-nrf52840,sensor-hx711,status-led-onboard
+          - board-xiao-nrf52840,sensor-hx711,status-led-external
+          - board-xiao-nrf52840,test-mode,status-led-onboard
     defaults:
       run:
         working-directory: crates/firmware

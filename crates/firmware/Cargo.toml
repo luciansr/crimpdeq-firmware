@@ -64,13 +64,19 @@ report-rate-1000 = ["crimpdeq-board-nrf52840-xiao/report-rate-1000"]
 # see what the firmware is doing. It holds HFXO on for USBD, so take it out of
 # `default` before shipping on battery.
 usb-diag = ["crimpdeq-board-nrf52840-xiao/usb-diag"]
-# External D6 WS2812-family LED plus the XIAO's built-in RGB LED.
+# Status indicators, one feature per light. Each is its own peripheral, its own
+# pins and its own brightness, so a production board that fits only the onboard
+# RGB does not carry the WS2812 encoder, hold PWM0, or drive D6 into open air.
 #
-# Forwards nothing any more: `crimpdeq_core::status` is unconditional, so a
-# build without this feature still has `DeviceStatus` and uses
-# `platform::NoIndicator` instead of a `#[cfg]` at every call site. What this
-# feature now gates is exactly what it names — the PWM drivers and the pins.
-status-led = ["crimpdeq-board-nrf52840-xiao/status-led"]
+# `crimpdeq_core::status` is unconditional either way: a build with neither light
+# uses `platform::NoIndicator` rather than a `#[cfg]` at every call site.
+status-led = ["status-led-onboard", "status-led-external"] # Both — the historical name.
+status-led-onboard = [
+    "crimpdeq-board-nrf52840-xiao/status-led-onboard",
+] # XIAO built-in RGB only; the production configuration.
+status-led-external = [
+    "crimpdeq-board-nrf52840-xiao/status-led-external",
+] # WS2812-family LED on D6 only.
 
 
 [dependencies]

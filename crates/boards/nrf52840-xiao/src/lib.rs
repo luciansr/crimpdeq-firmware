@@ -32,13 +32,17 @@ pub mod pins;
 pub mod ports;
 pub mod progressor;
 pub mod rates;
-#[cfg(feature = "status-led")]
-pub mod status_led;
 pub mod storage;
 pub mod usb_diag;
-// Shared by the status LED and the bench diagnostic that exists to tell you
-// whether the status LED is wired, so it is gated on either.
-#[cfg(any(feature = "status-led", feature = "led-self-test"))]
+// One module per light, because each is its own peripheral, its own pins and its
+// own brightness. `crimpdeq_core::platform::Lights` composes them.
+#[cfg(feature = "status-led-onboard")]
+pub mod onboard_light;
+#[cfg(feature = "status-led-external")]
+pub mod ws2812_light;
+// Shared by the external light and the bench diagnostic that exists to tell you
+// whether it is wired, so it is gated on either.
+#[cfg(any(feature = "status-led-external", feature = "led-self-test"))]
 pub mod ws2812;
 
 mod init;

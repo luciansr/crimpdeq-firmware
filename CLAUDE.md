@@ -518,10 +518,29 @@ asks the device to report its configuration. Full byte tables are in
 
 ## Status LED
 
-The default-enabled `status-led` feature drives both indicators: PWM0/EasyDMA sends the
-800 kHz one-wire waveform to the external WS2812-family LED on D6/P1.11, while
-PWM1 drives the XIAO's built-in active-low channels (red P0.26, green P0.30,
-blue P0.06). See [`docs/hardware/status-led.md`](docs/hardware/status-led.md).
+**One feature per light**, because each is its own peripheral, its own pins and its
+own brightness. `status-led-external` drives the WS2812-family LED on D6/P1.11
+through PWM0/EasyDMA at 800 kHz, capped at 24/255 because an addressable part at
+full white draws more than the rest of the board put together.
+`status-led-onboard` drives the XIAO's built-in active-low channels (red P0.26,
+green P0.30, blue P0.06) on PWM1 at 160/255 — resistor-limited, so nothing to
+protect against. `status-led` enables both and is the default; enabling neither
+gives `platform::NoIndicator`.
+
+**A production board that fits only the built-in LED should build
+`status-led-onboard`.** Nothing breaks with the external feature on and no LED
+attached — PWM0 disables itself between frames and the pin idles low — but the
+image carries the WS2812 encoder, holds PWM0, and drives D6 into open air 30
+times a second. More to the point, the two lights shared one brightness until
+they became separate types, so the external LED's current cap dimmed the *only*
+indicator on a board that had no external LED.
+
+The status→colour mapping, the animation phase and the test-mode overlay live in
+`crimpdeq_core::platform::light` (`Lights` and `Fanout`) and are host-tested.
+They used to sit inside the board's PWM driver, which is the same shape as
+[`ISSUES.md`](ISSUES.md) §6 — the heavily tested colour model was innocent and the
+untested code three layers below it was at fault. See
+[`docs/hardware/status-led.md`](docs/hardware/status-led.md).
 
 **The wire format is `crates/boards/nrf52840-xiao/src/ws2812.rs`**, shared with
 the bench diagnostic so both drive the same encoder. Every sequence word carries
