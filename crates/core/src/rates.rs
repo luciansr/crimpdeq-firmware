@@ -108,7 +108,7 @@ mod tests {
     /// Every report rate the firmware offers a `report-rate-*` feature for,
     /// plus the two native-only ADC rates (90 and 330) that can also be
     /// reported at.
-    const OFFERED_REPORT_RATES: [u32; 10] = [40, 80, 90, 125, 160, 250, 320, 330, 500, 1000];
+    const OFFERED_REPORT_RATES: [u32; 11] = [40, 80, 90, 125, 160, 250, 320, 330, 350, 500, 1000];
 
     #[test]
     fn shipped_configurations_keep_the_packet_size_they_shipped_with() {
@@ -118,7 +118,21 @@ mod tests {
         assert_eq!(samples_per_packet(90), 5, "90 Hz must still pack 5");
         assert_eq!(samples_per_packet(320), 20, "320 Hz must still pack 20");
         assert_eq!(samples_per_packet(330), 20, "330 Hz must pack 20");
+        assert_eq!(samples_per_packet(350), 21, "350 Hz must pack 21");
         assert_eq!(samples_per_packet(1000), 22, "1000 Hz must still pack 22");
+    }
+
+    /// 350 Hz — the ADS1220's turbo rate, reported 1:1 — lands one sample below
+    /// the ATT cap, which is the last rate that does. 352 Hz (16 x 22) is where
+    /// the cap starts deciding instead of the target packet rate, so this is the
+    /// boundary worth pinning rather than merely deriving.
+    #[test]
+    fn the_turbo_rate_sits_just_inside_the_att_cap() {
+        assert_eq!(samples_per_packet(350), 21);
+        assert!(samples_per_packet(350) < MAX_SAMPLES_PER_PACKET);
+        assert_eq!(samples_per_packet(352), MAX_SAMPLES_PER_PACKET);
+        // 21 x 8 + 2 = 170 bytes, inside the 182-byte iOS ATT payload.
+        assert_eq!(samples_per_packet(350) * 8 + 2, 170);
     }
 
     #[test]
@@ -151,6 +165,7 @@ mod tests {
         assert_eq!(queue_depth(250), 9);
         assert_eq!(queue_depth(320), 8);
         assert_eq!(queue_depth(330), 9);
+        assert_eq!(queue_depth(350), 9);
         assert_eq!(queue_depth(500), 12);
         assert_eq!(queue_depth(1000), 23);
     }
@@ -185,7 +200,7 @@ mod tests {
         // Below 352 Hz (16 x 22) the packet rate should hold near 16/s. Above
         // it the sample cap takes over and packets get more frequent instead,
         // which is the documented trade and not a defect.
-        for rate in [80, 90, 125, 160, 250, 320, 330] {
+        for rate in [80, 90, 125, 160, 250, 320, 330, 350] {
             let packets = packets_per_second(rate);
             assert!(
                 (TARGET_PACKETS_PER_SECOND..TARGET_PACKETS_PER_SECOND + 4).contains(&packets),
@@ -199,10 +214,14 @@ mod tests {
     fn the_integer_ratio_rule_accepts_exactly_the_documented_pairs() {
         // The table in CLAUDE.md, as an assertion. Each entry is an ADC rate
         // and every report rate that legally divides it.
-        let table: [(u32, &[u32]); 6] = [
+        let table: [(u32, &[u32]); 7] = [
             (80, &[80, 40]),
             (90, &[90]),
             (330, &[330]),
+            // 350 = 2 x 5^2 x 7, and every offered report rate is a power of
+            // two times 5 or 125. Nothing divides it, so the ADS1220's turbo
+            // rate reports 1:1 or not at all.
+            (350, &[350]),
             (250, &[250, 125]),
             (320, &[320, 160, 80, 40]),
             (1000, &[1000, 500, 250, 125, 40]),
@@ -227,6 +246,9 @@ mod tests {
         assert!(!divides_exactly(1000, 320), "1000/320 = 3.125");
         assert!(!divides_exactly(330, 320), "330/320 = 1.03");
         assert!(!divides_exactly(90, 80), "90/80 = 1.125");
+        assert!(!divides_exactly(350, 320), "350/320 = 1.09");
+        assert!(!divides_exactly(350, 250), "350/250 = 1.4");
+        assert!(!divides_exactly(350, 125), "350/125 = 2.8");
     }
 
     #[test]
@@ -252,10 +274,13 @@ mod tests {
 
     #[test]
     fn only_the_odd_rates_have_a_fractional_microsecond_period() {
-        // 90 and 330 Hz are the two the ADS1220 offers that do not divide
-        // 1_000_000, which is why the firmware warns about them at startup.
+        // 90, 330 and 350 Hz are the three the ADS1220 offers that do not
+        // divide 1_000_000, which is why the firmware warns about them at
+        // startup. 1e6/350 = 2857.14 us, so integer stamps alternate
+        // 2857/2857/2858 — truncation, not jitter in the signal.
         assert!(!report_period_is_whole_us(90));
         assert!(!report_period_is_whole_us(330));
+        assert!(!report_period_is_whole_us(350));
         for rate in [40, 80, 125, 160, 250, 320, 500, 1000] {
             assert!(report_period_is_whole_us(rate), "{rate} Hz");
         }

@@ -74,16 +74,30 @@ pub const ADC_RATE_HZ: u32 = 80;
     not(feature = "test-mode")
 ))]
 pub const ADC_RATE_HZ: u32 = 1000;
+/// Turbo mode, not normal — the only rate here that is. See
+/// `crimpdeq_core::sensor::ads1220::SampleRate` for why 350 SPS turbo is quieter
+/// than the 330 SPS beside it.
+#[cfg(all(
+    feature = "sensor-ads1220",
+    feature = "ads-rate-350",
+    not(feature = "ads-rate-1000"),
+    not(feature = "test-mode")
+))]
+pub const ADC_RATE_HZ: u32 = 350;
 #[cfg(all(
     feature = "sensor-ads1220",
     feature = "ads-rate-330",
-    not(feature = "ads-rate-1000"),
+    not(any(feature = "ads-rate-350", feature = "ads-rate-1000")),
     not(feature = "test-mode")
 ))]
 pub const ADC_RATE_HZ: u32 = 330;
 #[cfg(all(
     feature = "sensor-ads1220",
-    not(any(feature = "ads-rate-330", feature = "ads-rate-1000")),
+    not(any(
+        feature = "ads-rate-330",
+        feature = "ads-rate-350",
+        feature = "ads-rate-1000"
+    )),
     not(feature = "test-mode")
 ))]
 pub const ADC_RATE_HZ: u32 = 90;
@@ -92,6 +106,8 @@ pub const ADC_RATE_HZ: u32 = 90;
 /// no real sensor here reaches.
 #[cfg(all(feature = "test-mode", feature = "mock-rate-1000"))]
 pub const ADC_RATE_HZ: u32 = 1000;
+#[cfg(all(feature = "test-mode", feature = "mock-rate-350"))]
+pub const ADC_RATE_HZ: u32 = 350;
 #[cfg(all(feature = "test-mode", feature = "mock-rate-330"))]
 pub const ADC_RATE_HZ: u32 = 330;
 #[cfg(all(feature = "test-mode", feature = "mock-rate-320"))]
@@ -104,6 +120,7 @@ pub const ADC_RATE_HZ: u32 = 250;
         feature = "mock-rate-250",
         feature = "mock-rate-320",
         feature = "mock-rate-330",
+        feature = "mock-rate-350",
         feature = "mock-rate-1000"
     ))
 ))]
@@ -303,9 +320,18 @@ compile_error!(
 );
 
 // --- 90 Hz ADC (ADS1220 at 90 SPS, the default ADS rate): nothing divides ---
+//
+// The `not(any(...))` must name *every* other ADS rate, or this fires alongside
+// that rate's own guard and reports an ADC rate the build is not using. Two
+// compile errors where one is wrong is worse than one, because the wrong one
+// names a rate nobody selected.
 #[cfg(all(
     feature = "sensor-ads1220",
-    not(any(feature = "ads-rate-330", feature = "ads-rate-1000")),
+    not(any(
+        feature = "ads-rate-330",
+        feature = "ads-rate-350",
+        feature = "ads-rate-1000"
+    )),
     any(
         feature = "report-rate-40",
         feature = "report-rate-80",
@@ -347,6 +373,35 @@ compile_error!(
 ))]
 compile_error!(
     "330 Hz ADC: no offered report rate divides 330 exactly (320 Hz would be 1.03,      250 Hz would be 1.32). Use report-rate-native to report at 330 Hz, or select      ads-rate-1000, which supports report-rate-1000 / 500 / 250 / 125 / 40."
+);
+
+// --- 350 Hz ADC (ADS1220 in turbo mode, or the mock impersonating it) ---
+//
+// 350 = 2 x 5^2 x 7, while every offered report rate is a power of two times 5
+// or 125, so none of them divides it. This is the shipped ADS1220 rate and it
+// reports 1:1 by design — the turbo mode's whole point is a quieter sample at
+// the rate the client actually receives, which averaging back down would spend.
+#[cfg(all(
+    any(
+        all(feature = "sensor-ads1220", feature = "ads-rate-350"),
+        feature = "mock-rate-350",
+    ),
+    any(
+        feature = "report-rate-40",
+        feature = "report-rate-80",
+        feature = "report-rate-125",
+        feature = "report-rate-160",
+        feature = "report-rate-250",
+        feature = "report-rate-320",
+        feature = "report-rate-500",
+        feature = "report-rate-1000",
+    ),
+))]
+compile_error!(
+    "350 Hz ADC: no offered report rate divides 350 exactly (320 Hz would be 1.09, \
+     250 Hz would be 1.4, 125 Hz would be 2.8). Use report-rate-native to report at \
+     350 Hz, which is what this configuration is for, or select ads-rate-1000, which \
+     supports report-rate-1000 / 500 / 250 / 125 / 40."
 );
 
 // --- 250 Hz ADC (mock only): 250 and 125 divide ---
@@ -412,6 +467,23 @@ compile_error!(
 const _: () = assert!(
     rates::divides_exactly(ADC_RATE_HZ, REPORT_RATE_HZ),
     "the report rate must divide the ADC rate exactly (integer ratio only)"
+);
+
+/// The ADS1220's turbo configuration reports **1:1**, and says so positively.
+///
+/// The `compile_error!` above says which pairings are illegal, which is not the
+/// same claim: it would still be satisfied by a future report rate that happened
+/// to divide 350. Turbo mode exists to make the sample the client actually
+/// receives quieter, and averaging it back down would spend exactly what was
+/// paid for — so this configuration is 1:1 by intent, not by arithmetic
+/// coincidence, and that intent belongs in the build.
+#[cfg(any(
+    all(feature = "sensor-ads1220", feature = "ads-rate-350"),
+    feature = "mock-rate-350",
+))]
+const _: () = assert!(
+    REPORT_RATE_HZ == ADC_RATE_HZ,
+    "the 350 SPS turbo configuration must report 1:1, with no decimation"
 );
 
 // ---------------------------------------------------------------------------

@@ -102,6 +102,7 @@ jobs:
           - board-xiao-nrf52840,sensor-nau7802
           - board-xiao-nrf52840,sensor-nau7802,nau-rate-320,status-led
           - board-xiao-nrf52840,sensor-ads1220
+          - board-xiao-nrf52840,sensor-ads1220,ads-rate-350
           - board-xiao-nrf52840,sensor-ads1220,ads-rate-1000,status-led
           # Decimation: a report rate below the ADC rate, on real sensors.
           - board-xiao-nrf52840,sensor-nau7802,nau-rate-320,report-rate-80
@@ -189,6 +190,15 @@ jobs:
           # 90 Hz has no valid offered report rate at all.
           expect_failure "board-xiao-nrf52840,sensor-ads1220,report-rate-80" \
             "no offered report rate divides 90 exactly"
+          # Neither does 350 (turbo). 250 would be 1.4 and 125 would be 2.8 —
+          # both close enough to look usable, which is why they are named.
+          expect_failure "board-xiao-nrf52840,sensor-ads1220,ads-rate-350,report-rate-250" \
+            "no offered report rate divides 350 exactly"
+          expect_failure "board-xiao-nrf52840,test-mode,mock-rate-350,report-rate-125" \
+            "no offered report rate divides 350 exactly"
+          # Turbo and normal mode are different register values, not a rate knob.
+          expect_failure "board-xiao-nrf52840,sensor-ads1220,ads-rate-350,ads-rate-330" \
+            "Select at most one ADS1220 rate"
           # 320 / 250 and 80 / 250 are not integers either.
           expect_failure "board-xiao-nrf52840,sensor-nau7802,nau-rate-320,report-rate-250" \
             "must divide 320 exactly"

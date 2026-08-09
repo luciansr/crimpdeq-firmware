@@ -47,29 +47,48 @@ pub enum Gain {
 /// `MODE[1:0]` in configuration register 1 — the modulator clock, which scales
 /// the whole data-rate ladder.
 ///
-/// The driver runs in normal mode only. Turbo (`0b10`, 512 kHz modulator) would
-/// double every rate to a 2000 SPS maximum, but it also doubles the analog power
-/// and halves the per-sample settling, and this design deliberately tops out at
-/// 1000 SPS. The field is still written explicitly so register 1 is fully
-/// specified rather than relying on a reset default.
-const MODE_NORMAL: u8 = 0b00;
-
-/// Output data rate (samples per second), as the `DR[2:0]` code producing it.
+/// Normal clocks the ΔΣ modulator at 256 kHz; turbo doubles it to 512 kHz and
+/// with it every rate the `DR` field selects. Duty-cycle mode (`0b01`), which
+/// quarters it, is not offered.
 ///
-/// Normal mode only — see [`MODE_NORMAL`].
+/// **The mode is not a free choice alongside the rate.** The same `DR` code
+/// means a different number of samples per second in each, so pairing them is
+/// how you get a build whose `ADC_RATE_HZ` and actual converter disagree.
+/// [`SampleRate`] therefore carries both, and neither of these is ever selected
+/// on its own.
+const MODE_NORMAL: u8 = 0b00;
+const MODE_TURBO: u8 = 0b10;
+
+/// Output data rate, as the (`MODE[1:0]`, `DR[2:0]`) pair producing it.
+///
+/// # Why turbo is here
+///
+/// This driver used to be normal-mode only, on the reasoning that turbo doubles
+/// the analog supply current for rates the design did not need. That was the
+/// wrong way round for a load cell: what turbo actually buys at a *fixed* output
+/// rate is oversampling ratio, and OSR is the whole noise story.
+///
+/// Turbo at 350 SPS runs the modulator at 512 kHz for an OSR of ~1463 — the same
+/// as *normal mode at 175 SPS* — so its noise matches normal-175 rather than
+/// normal-330, roughly a 1.4x improvement, while giving slightly more bandwidth
+/// than 330. The price is the analog supply current roughly doubling (order
+/// 400 µA against 200 µA at gain 128), which is small beside the radio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub enum SampleRate {
-    /// 90 SPS: `DR = 0b010`.
-    Sps90 = 0b010,
-    /// 330 SPS: `DR = 0b100`.
+    /// 90 SPS, normal mode: `MODE = 0b00`, `DR = 0b010`.
+    Sps90,
+    /// 330 SPS, normal mode: `MODE = 0b00`, `DR = 0b100`.
+    Sps330,
+    /// 1000 SPS, normal mode: `MODE = 0b00`, `DR = 0b110` — the fastest normal rate.
+    Sps1000,
+    /// 350 SPS, turbo mode: `MODE = 0b10`, `DR = 0b011`.
     ///
-    /// The middle of the ladder, and the useful one for a hangboard: fast
-    /// enough to resolve the rise of a maximal pull, slow enough that the
-    /// converter's own noise is still well below a strain gauge's.
-    Sps330 = 0b100,
-    /// 1000 SPS: `DR = 0b110` — the fastest rate the driver allows.
-    Sps1000 = 0b110,
+    /// The best operating point this driver offers for a hangboard. The turbo
+    /// ladder is the normal one doubled, so `DR = 0b011` — normal mode's
+    /// 175 SPS — is 350 SPS here. Fast enough to resolve the rise of a maximal
+    /// pull, and quieter than normal mode's neighbouring 330 SPS for the reason
+    /// in the type's own docs.
+    Sps350Turbo,
 }
 
 impl SampleRate {
@@ -79,6 +98,25 @@ impl SampleRate {
             SampleRate::Sps90 => 90,
             SampleRate::Sps330 => 330,
             SampleRate::Sps1000 => 1000,
+            SampleRate::Sps350Turbo => 350,
+        }
+    }
+
+    /// The `DR[2:0]` code, which only means a rate together with [`Self::mode`].
+    const fn dr_code(self) -> u8 {
+        match self {
+            SampleRate::Sps90 => 0b010,
+            SampleRate::Sps330 => 0b100,
+            SampleRate::Sps1000 => 0b110,
+            SampleRate::Sps350Turbo => 0b011,
+        }
+    }
+
+    /// The `MODE[1:0]` field this rate is defined against.
+    const fn mode(self) -> u8 {
+        match self {
+            SampleRate::Sps90 | SampleRate::Sps330 | SampleRate::Sps1000 => MODE_NORMAL,
+            SampleRate::Sps350Turbo => MODE_TURBO,
         }
     }
 }
@@ -108,8 +146,11 @@ fn reg0_byte(gain: Gain) -> u8 {
 
 /// Register 1: `DR[2:0]` in bits 7:5, `MODE[1:0]` in bits 4:3, continuous
 /// conversion (`CM` = 1, bit 2); `TS` and `BCS` stay off.
+///
+/// Both fields come from the one [`SampleRate`], so a rate cannot be written
+/// against the wrong modulator clock.
 fn reg1_byte(rate: SampleRate) -> u8 {
-    ((rate as u8) << 5) | (MODE_NORMAL << 3) | 0x04
+    (rate.dr_code() << 5) | (rate.mode() << 3) | 0x04
 }
 
 /// Errors returned by the ADS1220 driver.
@@ -299,10 +340,12 @@ mod tests {
         // MUX AIN0/AIN1 (0), gain 128 (0b111) in bits 3:1, PGA enabled.
         assert_eq!(reg0_byte(Gain::X128), 0x0E);
         assert_eq!(reg0_byte(Gain::X1), 0x00);
-        // Data rate in bits 7:5, normal mode + continuous conversion (CM = 1).
+        // Data rate in bits 7:5, mode in 4:3, continuous conversion (CM = 1).
         assert_eq!(reg1_byte(SampleRate::Sps90), 0x44);
         assert_eq!(reg1_byte(SampleRate::Sps330), 0x84);
         assert_eq!(reg1_byte(SampleRate::Sps1000), 0xC4);
+        // Turbo: DR 0b011 << 5 | MODE 0b10 << 3 | CM.
+        assert_eq!(reg1_byte(SampleRate::Sps350Turbo), 0x74);
         // External reference REFP0/REFN0 -> ratiometric.
         assert_eq!(REG2_RATIOMETRIC, 0x40);
     }
@@ -312,21 +355,35 @@ mod tests {
     /// future rate addition cannot silently disturb the mode or conversion bits.
     #[test]
     fn register_one_fields_match_the_datasheet_layout() {
-        for (rate, dr, sps) in [
-            (SampleRate::Sps90, 0b010u8, 90u32),
-            (SampleRate::Sps330, 0b100, 330),
-            (SampleRate::Sps1000, 0b110, 1000),
+        for (rate, dr, mode, sps) in [
+            (SampleRate::Sps90, 0b010u8, MODE_NORMAL, 90u32),
+            (SampleRate::Sps330, 0b100, MODE_NORMAL, 330),
+            (SampleRate::Sps1000, 0b110, MODE_NORMAL, 1000),
+            (SampleRate::Sps350Turbo, 0b011, MODE_TURBO, 350),
         ] {
             let byte = reg1_byte(rate);
             assert_eq!(byte >> 5, dr, "DR bits for {rate:?}");
-            assert_eq!(
-                (byte >> 3) & 0b11,
-                MODE_NORMAL,
-                "MODE must stay normal for {rate:?}"
-            );
+            assert_eq!((byte >> 3) & 0b11, mode, "MODE bits for {rate:?}");
             assert_eq!((byte >> 2) & 0b1, 1, "CM (continuous) for {rate:?}");
             assert_eq!(byte & 0b11, 0, "TS/BCS must stay off for {rate:?}");
             assert_eq!(rate.samples_per_second(), sps);
+        }
+    }
+
+    /// The turbo ladder is the normal one doubled, and that relationship is what
+    /// makes `DR = 0b011` mean 350 SPS rather than the 175 it means in normal
+    /// mode. Getting it wrong gives a build whose `ADC_RATE_HZ` is exactly half
+    /// or double the converter's — which produces perfectly spaced, perfectly
+    /// monotonic timestamps at the wrong rate, and nothing anywhere errors.
+    #[test]
+    fn turbo_doubles_the_rate_its_dr_code_means_in_normal_mode() {
+        // Normal-mode DR 0b011 is 175 SPS; the same code in turbo is 350.
+        assert_eq!(SampleRate::Sps350Turbo.dr_code(), 0b011);
+        assert_eq!(SampleRate::Sps350Turbo.samples_per_second(), 2 * 175);
+        assert_eq!(SampleRate::Sps350Turbo.mode(), MODE_TURBO);
+        // And nothing else moved to turbo by accident.
+        for rate in [SampleRate::Sps90, SampleRate::Sps330, SampleRate::Sps1000] {
+            assert_eq!(rate.mode(), MODE_NORMAL, "{rate:?} must stay normal");
         }
     }
 

@@ -16,9 +16,12 @@ sensor-ads1220 = ["crimpdeq-board-nrf52840-xiao/sensor-ads1220"] # ADS1220 over 
 # NAU7802 output data rate (defaults to 80 SPS when neither is set).
 nau-rate-80 = ["crimpdeq-board-nrf52840-xiao/nau-rate-80"]
 nau-rate-320 = ["crimpdeq-board-nrf52840-xiao/nau-rate-320"]
-# ADS1220 output data rate (defaults to 90 SPS when none is set).
+# ADS1220 output data rate (defaults to 90 SPS when none is set). `ads-rate-350`
+# is turbo mode and is the quietest useful point on the ladder; the rest are
+# normal mode. 350 Hz is native-report-only — nothing offered divides it.
 ads-rate-90 = ["crimpdeq-board-nrf52840-xiao/ads-rate-90"]
 ads-rate-330 = ["crimpdeq-board-nrf52840-xiao/ads-rate-330"]
+ads-rate-350 = ["crimpdeq-board-nrf52840-xiao/ads-rate-350"]
 ads-rate-1000 = ["crimpdeq-board-nrf52840-xiao/ads-rate-1000"]
 
 # Test mode: a synthetic load cell in place of a real ADC. Counts as a *sensor*
@@ -33,6 +36,11 @@ mock-rate-320 = ["crimpdeq-board-nrf52840-xiao/mock-rate-320"]
 # Impersonates an ADS1220 at 330 SPS. Like the ADC it models, no offered report
 # rate divides it, so it only pairs with report-rate-native.
 mock-rate-330 = ["crimpdeq-board-nrf52840-xiao/mock-rate-330"]
+# Impersonates an ADS1220 in turbo mode at 350 SPS — the shipped ADS1220
+# configuration. Like the rate it models, nothing offered divides it, so it only
+# pairs with report-rate-native. 1e6/350 is not a whole number of microseconds,
+# which is the timestamp arithmetic this rate exists to exercise.
+mock-rate-350 = ["crimpdeq-board-nrf52840-xiao/mock-rate-350"]
 mock-rate-1000 = ["crimpdeq-board-nrf52840-xiao/mock-rate-1000"]
 
 # BLE report rate, independent of the ADC rate (see `src/rates.rs`). The default

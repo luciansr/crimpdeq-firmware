@@ -49,10 +49,17 @@ compile_error!(
 compile_error!("Select at most one NAU7802 rate (nau-rate-80 or nau-rate-320)");
 #[cfg(any(
     all(feature = "ads-rate-90", feature = "ads-rate-330"),
+    all(feature = "ads-rate-90", feature = "ads-rate-350"),
     all(feature = "ads-rate-90", feature = "ads-rate-1000"),
+    all(feature = "ads-rate-330", feature = "ads-rate-350"),
     all(feature = "ads-rate-330", feature = "ads-rate-1000"),
+    all(feature = "ads-rate-350", feature = "ads-rate-1000"),
 ))]
-compile_error!("Select at most one ADS1220 rate (ads-rate-90, ads-rate-330 or ads-rate-1000)");
+compile_error!(
+    "Select at most one ADS1220 rate (ads-rate-90, ads-rate-330, ads-rate-350 or \
+     ads-rate-1000). Note ads-rate-350 is turbo mode and the rest are normal mode, \
+     so they are not interchangeable register values."
+);
 
 /// The delay a driver on this board blocks on.
 pub type Delay = embassy_time::Delay;

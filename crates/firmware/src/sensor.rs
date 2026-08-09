@@ -140,12 +140,25 @@ mod ads1220 {
         gain: Gain::X128,
         rate: SampleRate::Sps1000,
     };
-    #[cfg(all(feature = "ads-rate-330", not(feature = "ads-rate-1000")))]
+    /// The quiet one, and the only turbo-mode entry here.
+    #[cfg(all(feature = "ads-rate-350", not(feature = "ads-rate-1000")))]
+    pub const CONFIG: Config = Config {
+        gain: Gain::X128,
+        rate: SampleRate::Sps350Turbo,
+    };
+    #[cfg(all(
+        feature = "ads-rate-330",
+        not(any(feature = "ads-rate-350", feature = "ads-rate-1000"))
+    ))]
     pub const CONFIG: Config = Config {
         gain: Gain::X128,
         rate: SampleRate::Sps330,
     };
-    #[cfg(not(any(feature = "ads-rate-330", feature = "ads-rate-1000")))]
+    #[cfg(not(any(
+        feature = "ads-rate-330",
+        feature = "ads-rate-350",
+        feature = "ads-rate-1000"
+    )))]
     pub const CONFIG: Config = Config {
         gain: Gain::X128,
         rate: SampleRate::Sps90,

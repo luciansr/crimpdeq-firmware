@@ -248,19 +248,37 @@ beyond the first: they wait on DRDY, and no supported converter has a FIFO.
 | ------- | ---------------- | ---- | -------------------------------------- | ----------------------------------------- | ---------- |
 | HX711   | `sensor-hx711`   | GPIO | D3/P0.29 clock, D2/P0.28 data           | fixed                                     | ~80 Hz     |
 | NAU7802 | `sensor-nau7802` | I2C  | D4/P0.04 SDA, D5/P0.05 SCL              | `nau-rate-80` (default) / `nau-rate-320`  | 80 / 320   |
-| ADS1220 | `sensor-ads1220` | SPI  | D8 SCK, D9 MISO, D10 MOSI, D2 CS, D3 DRDY | `ads-rate-90` (default) / `ads-rate-330` / `ads-rate-1000` | 90 / 330 / 1000 |
-| Mock    | `test-mode`      | none | none                                    | `mock-rate-80` (default) / `250` / `320` / `330` / `1000` | 80–1000 |
+| ADS1220 | `sensor-ads1220` | SPI  | D8 SCK, D9 MISO, D10 MOSI, D2 CS, D3 DRDY | `ads-rate-90` (default) / `ads-rate-330` / **`ads-rate-350`** / `ads-rate-1000` | 90 / 330 / 350 / 1000 |
+| Mock    | `test-mode`      | none | none                                    | `mock-rate-80` (default) / `250` / `320` / `330` / `350` / `1000` | 80–1000 |
 
-The ADS1220 is wired ratiometrically (reference = bridge excitation on REFP0/REFN0). It runs in
-**normal mode only** — register 1 pins `MODE = 0b00` explicitly, capping the rate ladder at
-1000 SPS; turbo mode is deliberately not used. Three of its seven normal-mode rates
-are offered (90, 330, 1000); the rest are a feature and an enum variant away.
+The ADS1220 is wired ratiometrically (reference = bridge excitation on REFP0/REFN0) — see
+[`docs/hardware/ads1220.md`](docs/hardware/ads1220.md), which is the only place the analog
+side is written down and the thing most likely to be missed on a first bring-up.
+
+**`ads-rate-350` is turbo mode; every other rate is normal mode.** An earlier version of
+this guide said the driver ran in normal mode only, because turbo doubles the analog supply
+current for rates the design did not need. That was the wrong way round for a load cell.
+What turbo buys at a *fixed* output rate is oversampling ratio, and OSR is the whole noise
+story: turbo clocks the modulator at 512 kHz instead of 256 kHz, so 350 SPS turbo has the
+same OSR as **normal mode at 175 SPS** — about 1.4× quieter than the 330 SPS beside it,
+with slightly more bandwidth. The price is roughly 200 µA more analog current, which is
+small next to the radio. `SampleRate` carries the `MODE` and `DR` fields together so a rate
+can never be written against the wrong modulator clock.
+
+**350 Hz reports 1:1.** 350 = 2·5²·7 and every offered report rate is a power of two times
+5 or 125, so nothing divides it — 250 would be 1.4, 125 would be 2.8. That is enforced by a
+`compile_error!` naming the near misses, *and* by a positive
+`assert!(REPORT_RATE_HZ == ADC_RATE_HZ)`: the two say different things, and the second is
+the one that says decimating this configuration would spend exactly what turbo bought.
 
 ```bash
 # NAU7802 at 320 SPS on the XIAO
 cargo build --release --no-default-features \
   --features board-xiao-nrf52840,sensor-nau7802,nau-rate-320
-# ADS1220 at 1000 SPS on the XIAO
+# ADS1220 at 350 SPS turbo, reported 1:1 — the quiet configuration
+cargo build --release --no-default-features \
+  --features board-xiao-nrf52840,sensor-ads1220,ads-rate-350
+# ADS1220 at 1000 SPS, normal mode
 cargo build --release --no-default-features \
   --features board-xiao-nrf52840,sensor-ads1220,ads-rate-1000
 ```
@@ -306,6 +324,7 @@ naming the rates that do work.
 | 80 Hz    | 80, 40 |
 | 90 Hz    | **none** — `native` (90 Hz) only |
 | 330 Hz   | **none** — `native` (330 Hz) only |
+| 350 Hz   | **none** — `native` (350 Hz) only |
 | 250 Hz   | 250, 125 |
 | 320 Hz   | 320, 160, 80, 40 |
 | 1000 Hz  | 1000, 500, 250, 125, 40 |
@@ -333,12 +352,14 @@ build behaves exactly as it did before the resampler existed**. The default buil
 | 250 Hz | 15 | 16.7 | 60 ms   | 9  |
 | 320 Hz | 20 | 16   | 62.5 ms | 8  |
 | 330 Hz | 20 | 16.5 | 60.6 ms | 9  |
+| 350 Hz | 21 | 16.7 | 60 ms   | 9  |
 | 500 Hz | 22 | 22.7 | 44 ms   | 12 |
 | 1000 Hz| 22 | 45.5 | 22 ms   | 23 |
 
-Const assertions pin 80→5, 90→5, 320→20, 330→20 and 1000→22 so the shipped
+Const assertions pin 80→5, 90→5, 320→20, 330→20, 350→21 and 1000→22 so the shipped
 configurations cannot drift, and pin every queue depth in the last column for the
-same reason.
+same reason. 350 Hz is the last rate below the ATT cap: 352 (16 × 22) is where the
+cap starts deciding the packet size instead of the target packet rate.
 
 **API compatibility:** the real Tindeq Progressor reports at 80 Hz and third-party
 apps are written against that. Treat anything above as opt-in and verify it — see
