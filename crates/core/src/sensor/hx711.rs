@@ -114,6 +114,22 @@ impl GainMode {
     pub const fn pulses(self) -> u8 {
         self as u8
     }
+
+    /// The amplification this mode actually applies.
+    ///
+    /// Deliberately separate from [`pulses`](Self::pulses), because the
+    /// discriminants are **pulse counts, not gains** — `A64` is `3` — and
+    /// reading one as the other is a mistake that produces a plausible,
+    /// wrongly-scaled weight rather than an error. The full-scale differential
+    /// range is `±0.5 · AVDD / amplification`, which is what makes this the
+    /// number the calibration arithmetic wants.
+    pub const fn amplification(self) -> u16 {
+        match self {
+            GainMode::A128 => 128,
+            GainMode::B32 => 32,
+            GainMode::A64 => 64,
+        }
+    }
 }
 
 /// HX711 driver over two GPIOs, a delay and a calibration store.

@@ -23,41 +23,63 @@ const REG2_RATIOMETRIC: u8 = 0b01 << 6;
 /// Register 3: default (no IDAC, DRDY on the dedicated pin).
 const REG3_DEFAULT: u8 = 0x00;
 
-/// Rated capacity of the load cell this driver's default factor assumes, in kg.
+/// Rated capacity of the load cell the default factor is characterised against.
 ///
-/// **Change this if your cell is not 100 kg.** Nothing in the repo documented a
-/// cell before this constant existed, which is why the default factor was
-/// inherited folklore rather than a derivation. 100 kg matches
-/// `crimpdeq_core::status::FULL_SCALE_KG`, the only capacity-shaped number the
-/// firmware already had.
-pub const CELL_CAPACITY_KG: f32 = 100.0;
+/// The cell salvaged from a **WeiHeng WH-C100** hanging scale, rated 150 kg,
+/// which is what this firmware is built around. Documented here because nothing
+/// in the repo named a load cell at all before, and that absence is how the
+/// default factor became folklore.
+pub const CELL_CAPACITY_KG: f32 = 150.0;
 
-/// Rated output of the load cell this driver's default factor assumes, in mV/V.
+/// Rated output of that cell, in mV/V — **back-derived, not from a datasheet**.
 ///
-/// 2.0 mV/V is the near-universal rating for a strain-gauge bridge.
-pub const CELL_SENSITIVITY_MV_PER_V: f32 = 2.0;
-
-/// Grams per raw count for an uncalibrated ADS1220, derived rather than inherited.
-///
-/// The excitation cancels, which is the point of the ratiometric wiring: the
-/// bridge outputs `V_exc * S` at rated load and the converter's full scale is
-/// `V_exc / gain`, so the ratio — and therefore the count — depends on neither.
+/// WeiHeng publish nothing for the cell inside a WH-C100, so this is what the
+/// HX711's empirically fitted factor implies: at gain 64 the fitted 0.08 g/count
+/// works out to 12 500 counts/kg, and
 ///
 /// ```text
-/// counts_per_kg = (S_mV_per_V / 1000) * gain * 2^23 / capacity_kg
-///               = (2.0 / 1000) * 128 * 8_388_608 / 100
-///               = 21_474.8 counts/kg
-/// factor        = 1000 g / 21_474.8 counts = 0.04657 g/count
+/// counts_per_kg = (S / 1000) * 128 * 2^23 / capacity_kg
+///        12_500 = (S / 1000) * 128 * 8_388_608 / 150   ->   S = 1.75 mV/V
 /// ```
 ///
-/// This driver used to inherit 0.08, which is the HX711-at-gain-64 value: right
-/// for that front end, wrong here by nearly a factor of two, and wrong in the
-/// one way nothing catches — a plausible number, scaled.
+/// which is an unremarkable figure for a cheap bridge and sits where you would
+/// expect between the common 1.0 and 2.0 ratings. It is recorded for
+/// cross-checking, not relied on: the default below needs no sensitivity at all.
+pub const CELL_SENSITIVITY_MV_PER_V: f32 = 1.75;
+
+/// Grams per raw count for an uncalibrated ADS1220.
 ///
-/// It is still only a starting point. A real cell's sensitivity is within a few
-/// percent of nominal, not exact, so a device on this factor is uncalibrated and
-/// [`Calibration::is_uncalibrated`] says so.
-pub const DEFAULT_CALIBRATION_FACTOR: f32 = 0.046_566_13;
+/// # Why this equals the HX711's, exactly
+///
+/// Not a coincidence, and not an inherited constant either — the two front ends
+/// have the **same full-scale span** for the same excitation:
+///
+/// ```text
+/// HX711 at gain 64:      FS = +-0.5 * AVDD / 64  = +-AVDD/128
+/// ADS1220 at gain 128:   FS = +-VREF / 128       = +-AVDD/128
+/// ```
+///
+/// The ADS1220's is `AVDD/128` because the reference *is* the bridge excitation
+/// (that is what the ratiometric wiring buys); the HX711's carries a factor of
+/// one half by definition, which its gain of 64 then cancels against the
+/// ADS1220's 128. Both map that span to +-2^23 counts, and in both the
+/// excitation cancels out of the measurement entirely. So the same cell produces
+/// the same counts per kilogram on either, and a factor fitted against one
+/// transfers to the other unchanged.
+///
+/// That makes this the best-grounded default available: it is an *empirical* fit
+/// against the actual cell, carried across by an identity rather than an
+/// assumption about sensitivity or capacity.
+///
+/// **An earlier version of this constant was 0.04657**, derived from an assumed
+/// 100 kg 2.0 mV/V cell. Both assumptions were wrong, and so was the reasoning —
+/// it treated the two front ends as needing different factors when the arithmetic
+/// says they need the same one. `the_two_front_ends_span_the_same_range` pins the
+/// identity so a gain change on either side cannot break it silently.
+///
+/// Still only a starting point: a fitted factor belongs to the cell it was fitted
+/// against, so a device on this reports [`Calibration::is_uncalibrated`].
+pub const DEFAULT_CALIBRATION_FACTOR: f32 = super::hx711::DEFAULT_CALIBRATION_FACTOR;
 
 const TARING_SAMPLES: usize = 16;
 const CALIBRATION_SAMPLES: usize = 100;
@@ -450,28 +472,41 @@ mod tests {
         }
     }
 
-    /// The default factor must follow from the formula in its own docs, not
-    /// from whatever number happened to be typed. If someone changes the assumed
-    /// cell, this fails until the constant is re-derived — which is the point:
-    /// an uncalibrated device reports plausible, wrongly-scaled kilograms, and
-    /// no downstream assertion can tell.
+    /// The identity the shared default rests on.
+    ///
+    /// An HX711 at gain 64 and an ADS1220 at gain 128 span the same differential
+    /// range for the same excitation, so the same cell yields the same counts per
+    /// kilogram and one fitted factor serves both. Change either gain and that
+    /// stops being true — silently, because every reported weight stays plausible
+    /// and merely scales. This is the guard against that.
     #[test]
-    fn the_default_factor_is_derived_from_the_assumed_cell() {
-        let gain = 128.0f32;
-        let full_scale_counts = (1u32 << 23) as f32;
-        let counts_per_kg =
-            (CELL_SENSITIVITY_MV_PER_V / 1000.0) * gain * full_scale_counts / CELL_CAPACITY_KG;
-        let derived = 1000.0 / counts_per_kg;
-
+    fn the_two_front_ends_span_the_same_range() {
+        // Full-scale differential as a fraction of the excitation.
+        let hx711_span = 0.5 / crate::sensor::hx711::GainMode::A64.amplification() as f32;
+        let ads1220_span = 1.0 / 128.0;
         assert!(
-            (DEFAULT_CALIBRATION_FACTOR - derived).abs() < 1e-6,
-            "constant {DEFAULT_CALIBRATION_FACTOR} does not match derived {derived}"
+            (hx711_span - ads1220_span).abs() < 1e-9,
+            "HX711 spans {hx711_span}, ADS1220 spans {ads1220_span}: the shared \
+             default calibration factor is only valid while these match"
         );
-        // And it is emphatically not the HX711's, which is what it used to be.
+        assert_eq!(
+            DEFAULT_CALIBRATION_FACTOR,
+            crate::sensor::hx711::DEFAULT_CALIBRATION_FACTOR
+        );
+    }
+
+    /// The recorded sensitivity is a cross-check on the fitted factor, so it has
+    /// to actually reproduce it. If someone edits the cell's capacity without
+    /// revisiting the rest, this is what says so.
+    #[test]
+    fn the_recorded_cell_reproduces_the_fitted_factor() {
+        let counts_per_kg =
+            (CELL_SENSITIVITY_MV_PER_V / 1000.0) * 128.0 * (1u32 << 23) as f32 / CELL_CAPACITY_KG;
+        let implied = 1000.0 / counts_per_kg;
         assert!(
-            (DEFAULT_CALIBRATION_FACTOR - crate::sensor::hx711::DEFAULT_CALIBRATION_FACTOR).abs()
-                > 0.03,
-            "the ADS1220 default drifted back towards the HX711's"
+            (implied - DEFAULT_CALIBRATION_FACTOR).abs() < 0.005,
+            "a {CELL_SENSITIVITY_MV_PER_V} mV/V, {CELL_CAPACITY_KG} kg cell implies \
+             {implied} g/count, but the default is {DEFAULT_CALIBRATION_FACTOR}"
         );
     }
 
