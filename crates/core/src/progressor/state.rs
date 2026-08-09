@@ -138,7 +138,13 @@ impl DeviceState {
             measurement_epoch: 0,
             calibration_points: [(0.0, 0.0); MAX_CALIBRATION_POINTS],
             calibration_point_count: 0,
-            battery_voltage: 4300,
+            // Seeded rather than left at zero, because an app can poll `0x6F`
+            // before the battery task's first read lands and a zero reads as a
+            // dead pack. This used to be 4300, which no single-cell LiPo reaches
+            // — an app showing "4.3 V" is being told something impossible. The
+            // nominal is a plausible full pack and is already the value a bench
+            // board substitutes.
+            battery_voltage: crate::battery::NOMINAL_BATTERY_MV,
             last_activity_time_ms: 0,
             ble_connected: false,
             sleep_state: SleepState::Awake,

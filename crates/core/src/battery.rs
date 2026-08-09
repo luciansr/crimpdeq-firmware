@@ -18,40 +18,67 @@
 //! more than I2C is — see `sensor/hx711.rs` for the same argument about a
 //! protocol.
 
-/// Battery millivolts from a ratiometric ADC reading in counts.
+/// Battery millivolts from a ratiometric ADC reading in counts, through a
+/// divider named by **its two resistors**.
 ///
 /// `raw` counts out of `full_scale_counts` span `full_scale_mv` at the ADC
-/// input, which sits below a divider attenuating by `divider_ratio`. Rounds to
-/// nearest rather than truncating, and treats a negative count as zero: a
-/// converter can read slightly below its own zero, and that is not a negative
-/// battery.
+/// input, which sits at the midpoint of a `high_ohms` over `low_ohms` pair. The
+/// pack is `V_adc * (high + low) / low`, and evaluating the whole thing as one
+/// `u64` expression means the result is rounded once rather than at every step.
 ///
-/// The XIAO nRF52840, for example, is `(raw, 4095, 3600, 3)` — a 12-bit SAADC
-/// against the 0.6 V internal reference at 1/6 gain, through the module's
-/// built-in ~3:1 divider. Those four numbers live in that board's crate.
-pub fn battery_mv_from_counts(
+/// # Why the resistors and not a ratio
+///
+/// This used to take a single `u32` `divider_ratio`, and that signature was the
+/// bug. The XIAO nRF52840's divider is 1 MΩ over 510 kΩ — a ratio of
+/// **1510/510 = 2.96078**, which no integer can express. It was passed as `3`,
+/// which over-reports every reading by **1.32%**: a 4200 mV pack read 4256 mV,
+/// and the low-battery cutoff fired at a true 3257 mV rather than the 3300 mV
+/// [`LOW_BATTERY_MV`] promises. Taking the resistors makes that unrepresentable
+/// — a divider is described by what is soldered to it, and a rounded ratio is a
+/// lossy encoding of that.
+///
+/// Rounds to nearest rather than truncating, and treats a negative count as
+/// zero: a converter can read slightly below its own zero, and that is not a
+/// negative battery.
+///
+/// The XIAO nRF52840 passes `(raw, 4096, 3600, 1_000_000, 510_000)` — a 12-bit
+/// SAADC against the 0.6 V internal reference at 1/6 gain. Note **4096**, not
+/// 4095: the SAADC maps a full-scale input to `2^RESOLUTION` and saturates at
+/// 4095, so 4095 is the largest representable count, not the span. Those five
+/// numbers live in that board's crate.
+pub fn battery_mv_from_divided_counts(
     raw: i16,
     full_scale_counts: u32,
     full_scale_mv: u32,
-    divider_ratio: u32,
+    high_ohms: u32,
+    low_ohms: u32,
 ) -> u32 {
+    let low = low_ohms.max(1) as u64;
     let counts = full_scale_counts.max(1) as u64;
     let raw = raw.max(0) as u64;
-    ((raw * full_scale_mv as u64 * divider_ratio as u64 + counts / 2) / counts) as u32
+
+    // Worst case for the shipped numbers is 4095 * 3600 * 1_510_000 ~= 2.2e13,
+    // four million times short of `u64::MAX`. The saturating cast at the end is
+    // for the clamped-denominator cases below, which produce nonsense on
+    // purpose — nonsense is visible in a log where a panic is not.
+    let numerator = raw * full_scale_mv as u64 * (high_ohms as u64 + low);
+    let denominator = counts * low;
+    ((numerator + denominator / 2) / denominator).min(u32::MAX as u64) as u32
 }
 
 /// Battery millivolts from a divider output already expressed in millivolts.
 ///
 /// For a converter whose HAL hands back a calibrated voltage rather than raw
 /// counts. `V_battery = V_adc * (high + low) / low`, the ordinary unloaded
-/// divider equation — a 33 kΩ over 10 kΩ pair scales by 4.3.
+/// divider equation — a 33 kΩ over 10 kΩ pair scales by 4.3. Rounds to nearest,
+/// for the same reason [`battery_mv_from_divided_counts`] does.
 ///
 /// No board on this branch has one; it is kept because it is the other half of
 /// the same arithmetic, it is tested, and a second controller that measures its
 /// pack this way should not have to rediscover it.
 pub fn battery_mv_through_divider(adc_mv: u32, high_ohms: u32, low_ohms: u32) -> u32 {
     let low = low_ohms.max(1) as u64;
-    ((adc_mv as u64 * (high_ohms as u64 + low)) / low) as u32
+    ((adc_mv as u64 * (high_ohms as u64 + low) + low / 2) / low).min(u32::MAX as u64) as u32
 }
 
 /// Battery voltage below which the pack is treated as empty, in millivolts.
@@ -341,40 +368,96 @@ mod tests {
     /// unnoticed until the one build that got it wrong panicked on the bench —
     /// and a panic in the battery task takes the whole device down.
     ///
-    /// Both clamp to 1 instead. The results are nonsense, and deliberately so:
-    /// nonsense is visible in a log where a dead device is not.
+    /// Everything clamps to 1 instead. The results are nonsense, and
+    /// deliberately so: nonsense is visible in a log where a dead device is not.
     #[test]
     fn a_zero_denominator_does_not_divide_by_zero() {
         assert_eq!(battery_mv_through_divider(1000, 33_000, 0), 33_001_000);
-        assert_eq!(battery_mv_from_counts(100, 0, 3600, 3), 1_080_000);
+        // Zero counts of full scale: the clamp leaves the divider maths intact.
+        assert_eq!(
+            battery_mv_from_divided_counts(100, 0, 3600, 1_000_000, 510_000),
+            1_065_882
+        );
+        // A zero low-side resistor is not a divider at all, and must still not panic.
+        assert_eq!(
+            battery_mv_from_divided_counts(100, 4096, 3600, 1_000_000, 0),
+            87_890_713
+        );
+    }
+
+    /// Nonsense inputs must saturate rather than wrap. A wrapped `u32` lands
+    /// somewhere plausible, which is the one outcome worse than an absurd number.
+    #[test]
+    fn an_absurd_divider_saturates_rather_than_wrapping() {
+        assert_eq!(
+            battery_mv_from_divided_counts(i16::MAX, 1, 3600, u32::MAX, 1),
+            u32::MAX
+        );
     }
 
     /// The numbers a XIAO nRF52840 passes in: a 12-bit SAADC against the 0.6 V
     /// internal reference at 1/6 gain (3.6 V full scale), through the module's
-    /// built-in ~3:1 divider.
+    /// built-in 1 MΩ over 510 kΩ divider.
     #[test]
     fn a_ratiometric_reading_scales_by_reference_and_divider() {
-        let pack_mv = |raw| battery_mv_from_counts(raw, 4095, 3600, 3);
+        let pack_mv = |raw| battery_mv_from_divided_counts(raw, 4096, 3600, 1_000_000, 510_000);
 
         assert_eq!(pack_mv(0), 0);
-        assert_eq!(pack_mv(4095), 10_800);
-        // A 4.2 V pack appears as 1.4 V at the input: about 1592 counts.
-        assert!((pack_mv(1592) as i32 - 4200).abs() <= 2);
+        // 3600 mV x 1510/510 x 4095/4096 — the largest count, not the span.
+        assert_eq!(pack_mv(4095), 10_656);
+        // A 4.2 V pack appears as 1418.5 mV at the input, which is 1614 counts.
+        assert_eq!(pack_mv(1614), 4200);
+    }
+
+    /// The defect this signature exists to prevent, pinned so it cannot return.
+    ///
+    /// The divider was passed as the integer `3` because a `u32` cannot hold
+    /// 1510/510 = 2.96078. Every reading came out 1.32% high: a full pack read
+    /// 4256 mV, and the low-battery cutoff fired at a true 3257 mV instead of
+    /// the 3300 mV [`LOW_BATTERY_MV`] documents. Nothing errored, because every
+    /// value involved stayed entirely plausible.
+    #[test]
+    fn the_old_integer_ratio_over_reported_by_one_and_a_third_percent() {
+        let pack_mv = |raw| battery_mv_from_divided_counts(raw, 4096, 3600, 1_000_000, 510_000);
+        // What the removed `battery_mv_from_counts(raw, 4095, 3600, 3)` computed.
+        let old_mv = |raw: u64| ((raw * 3600 * 3 + 2047) / 4095) as u32;
+
+        assert_eq!(pack_mv(1614), 4200, "the pack really is at 4.2 V");
+        assert_eq!(old_mv(1614), 4257, "and the integer ratio claimed 4257");
+
+        // The error is systematic, so it is worst exactly where it matters: at
+        // the threshold that powers the device off.
+        let at_cutoff: i16 = 1268; // a pack sitting exactly on the 3300 mV cutoff
+        assert_eq!(pack_mv(at_cutoff), LOW_BATTERY_MV);
+        assert_eq!(
+            old_mv(at_cutoff as u64),
+            3344,
+            "the old path called an empty pack healthy"
+        );
     }
 
     /// A converter can read a little below its own zero. That is noise, not a
     /// battery with negative voltage, and it must not wrap when cast.
     #[test]
     fn a_negative_count_reads_as_zero_rather_than_wrapping() {
-        assert_eq!(battery_mv_from_counts(-1, 4095, 3600, 3), 0);
-        assert_eq!(battery_mv_from_counts(i16::MIN, 4095, 3600, 3), 0);
+        assert_eq!(
+            battery_mv_from_divided_counts(-1, 4096, 3600, 1_000_000, 510_000),
+            0
+        );
+        assert_eq!(
+            battery_mv_from_divided_counts(i16::MIN, 4096, 3600, 1_000_000, 510_000),
+            0
+        );
     }
 
     /// Rounding to nearest rather than truncating: a whole millivolt of bias on
     /// every reading would sit right on top of a 150 mV hysteresis band.
     #[test]
     fn counts_round_to_the_nearest_millivolt() {
-        // 1 count of 4095 across 3600 mV x 3 is 2.637 mV, so it rounds to 3.
-        assert_eq!(battery_mv_from_counts(1, 4095, 3600, 3), 3);
+        // 1 count of 4096 across 3600 mV x 1510/510 is 2.602 mV, so it rounds to 3.
+        assert_eq!(
+            battery_mv_from_divided_counts(1, 4096, 3600, 1_000_000, 510_000),
+            3
+        );
     }
 }

@@ -596,10 +596,24 @@ impl Board {
         let mut battery_channel = ChannelConfig::single_ended(pins::battery_gpio!(peripherals));
         battery_channel.reference = saadc::Reference::Internal;
         battery_channel.gain = saadc::Gain::Gain1_6;
+        // Acquisition time, and it is not a default worth accepting. The
+        // divider's Thevenin source impedance is 1M || 510k ~= 338 kOhm, and
+        // Nordic's acquisition-time table allows only ~100 kOhm at the 10 us
+        // embassy defaults to. Under-acquisition does not error — the sampling
+        // capacitor simply never finishes charging, so every reading comes out
+        // *low* by an amount nothing reports. 40 us covers 800 kOhm, and costs
+        // ~240 us per burst against a read that sleeps between them anyway.
+        battery_channel.time = saadc::Time::_40US;
         let mut battery_config = SaadcConfig::default();
         battery_config.resolution = saadc::Resolution::_12bit;
+        // Enables hardware BURST, so one `sample()` is eight conversions.
         battery_config.oversample = saadc::Oversample::Over8x;
         let battery_adc = Saadc::new(peripherals.SAADC, Irqs, battery_config, [battery_channel]);
+        // Offset calibration. Nordic specifies the SAADC's offset error *after*
+        // this has run, so skipping it leaves an unspecified DC error on every
+        // reading — invisible, because an offset looks exactly like a battery
+        // that is slightly more or less charged than it is.
+        battery_adc.calibrate().await;
         let battery = ports::BoardBattery::new(battery_adc, battery_enable);
         usb_diag::set_stage(usb_diag::Stage::SensorsReady);
         diag!("boot: sensor and battery ADC initialized");
