@@ -91,7 +91,11 @@ crimpdeq-board-nrf52840-xiao = { path = "../boards/nrf52840-xiao", default-featu
 cortex-m-rt = { version = "0.7.5", features = ["set-vtor"] }
 # The defmt transport. Linked here because exactly one crate in an image may
 # provide the global logger.
-defmt-rtt        = "1.1.0"
+defmt-rtt = "1.1.0"
+# And the facade, for the handful of things only this crate knows: which driver
+# was composed onto the board's bus, and whether it came up calibrated. The
+# board cannot log those — it never learns which converter answered.
+defmt            = "1.1.0"
 embassy-executor = { version = "0.10.0", default-features = false, features = [
     "defmt",
     "executor-thread",

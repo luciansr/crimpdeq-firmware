@@ -14,7 +14,19 @@ const CALIBRATION_STORAGE_MAGIC: u32 = 0x4344_5146;
 const CALIBRATION_STORAGE_VERSION: u32 = 1;
 /// Number of bytes used to store the persisted calibration blob.
 const CALIBRATION_STORAGE_SIZE: usize = 16;
-/// The default calibration value, applied when flash holds no valid blob.
+/// The default calibration factor for a converter that names no other.
+///
+/// **This is not a universal constant, and treating it as one was a bug.** It is
+/// grams per raw count, which depends on the converter's full-scale span, its
+/// PGA gain, and the load cell's own sensitivity and capacity — so it belongs to
+/// a *driver*, not to this module. 0.08 is the value fitted for the upstream
+/// HX711 build at gain 64; applying it unchanged to an ADS1220 at gain 128
+/// against a full bridge-excitation reference gives a plausible-looking number
+/// that is wrong by a fixed multiple, with nothing to indicate it.
+///
+/// Each driver now names its own and passes it to [`Calibration::new`]. This
+/// remains as the fallback for a driver that has not been characterised, and as
+/// the value the mock uses so its inverse-calibration round trip is exact.
 pub const DEFAULT_CALIBRATION_FACTOR: f32 = 0.08;
 
 /// Errors that can occur while loading or storing calibration data.
@@ -134,15 +146,24 @@ fn decode_blob(bytes: &[u8; CALIBRATION_STORAGE_SIZE]) -> Result<f32, Calibratio
 pub struct CalibrationStore<S> {
     storage: S,
     sector_size: u32,
+    /// What [`load_or_default`](Self::load_or_default) returns for blank flash.
+    /// The driver's, not this module's — see [`DEFAULT_CALIBRATION_FACTOR`].
+    default_factor: f32,
 }
 
 impl<S: Storage> CalibrationStore<S> {
     /// Wrap a storage backend, reserving its last `sector_size` bytes for the blob.
-    pub fn new(storage: S, sector_size: u32) -> Self {
+    pub fn new(storage: S, sector_size: u32, default_factor: f32) -> Self {
         Self {
             storage,
             sector_size,
+            default_factor,
         }
+    }
+
+    /// The factor this store falls back to when flash holds no valid blob.
+    pub fn default_factor(&self) -> f32 {
+        self.default_factor
     }
 
     fn offset(&self) -> Result<u32, CalibrationError> {
@@ -171,7 +192,7 @@ impl<S: Storage> CalibrationStore<S> {
     pub fn load_or_default(&mut self) -> Result<f32, CalibrationError> {
         match self.load() {
             Ok(factor) => Ok(factor),
-            Err(CalibrationError::InvalidCalibration) => Ok(DEFAULT_CALIBRATION_FACTOR),
+            Err(CalibrationError::InvalidCalibration) => Ok(self.default_factor),
             Err(other) => Err(other),
         }
     }
@@ -198,20 +219,37 @@ pub struct Calibration<S> {
     store: CalibrationStore<S>,
     factor: f32,
     tare: i32,
+    uncalibrated: bool,
 }
 
 impl<S: Storage> Calibration<S> {
     /// Build calibration state, loading the persisted factor (or the default).
-    pub fn new(storage: S, sector_size: u32) -> Self {
-        let mut store = CalibrationStore::new(storage, sector_size);
-        let factor = store
-            .load_or_default()
-            .unwrap_or(DEFAULT_CALIBRATION_FACTOR);
+    ///
+    /// `default_factor` is the driver's, because grams per raw count is a
+    /// property of the converter and the cell in front of it. See
+    /// [`DEFAULT_CALIBRATION_FACTOR`].
+    pub fn new(storage: S, sector_size: u32, default_factor: f32) -> Self {
+        let mut store = CalibrationStore::new(storage, sector_size, default_factor);
+        let stored = store.load();
+        let uncalibrated = matches!(stored, Err(CalibrationError::InvalidCalibration));
+        let factor = stored.unwrap_or(default_factor);
         Self {
             store,
             factor,
             tare: 0,
+            uncalibrated,
         }
+    }
+
+    /// Whether this device booted onto its driver's default factor.
+    ///
+    /// True means flash held no valid blob, so reported kilograms are a guess
+    /// derived from an assumed cell rather than a measurement of *this* one. It
+    /// is worth saying out loud at startup: an uncalibrated device reports
+    /// numbers that look entirely reasonable and are simply wrong by a fixed
+    /// multiple, which is not a failure any downstream check can see.
+    pub fn is_uncalibrated(&self) -> bool {
+        self.uncalibrated
     }
 
     /// The calibration factor currently held in memory.
@@ -238,13 +276,18 @@ impl<S: Storage> Calibration<S> {
     pub fn update_factor(&mut self, factor: f32) -> Result<(), CalibrationError> {
         self.store.save(factor)?;
         self.factor = factor;
+        self.uncalibrated = false;
         Ok(())
     }
 
-    /// Persist and adopt the default calibration factor.
+    /// Persist and adopt this driver's default calibration factor.
     pub fn reset_to_default(&mut self) -> Result<(), CalibrationError> {
-        self.store.save(DEFAULT_CALIBRATION_FACTOR)?;
-        self.factor = DEFAULT_CALIBRATION_FACTOR;
+        let default_factor = self.store.default_factor();
+        self.store.save(default_factor)?;
+        self.factor = default_factor;
+        // The factor is now the default, and persisted — which is still not a
+        // measurement of this cell, so the device is uncalibrated again.
+        self.uncalibrated = true;
         Ok(())
     }
 
@@ -273,14 +316,16 @@ mod tests {
 
     #[test]
     fn save_then_load_round_trips() {
-        let mut store = CalibrationStore::new(MemStorage::new(), SECTOR);
+        let mut store =
+            CalibrationStore::new(MemStorage::new(), SECTOR, DEFAULT_CALIBRATION_FACTOR);
         store.save(0.08).unwrap();
         assert_eq!(store.load().unwrap(), 0.08);
     }
 
     #[test]
     fn blank_storage_is_invalid_but_defaults() {
-        let mut store = CalibrationStore::new(MemStorage::new(), SECTOR);
+        let mut store =
+            CalibrationStore::new(MemStorage::new(), SECTOR, DEFAULT_CALIBRATION_FACTOR);
         assert_eq!(store.load(), Err(CalibrationError::InvalidCalibration));
         assert_eq!(store.load_or_default().unwrap(), DEFAULT_CALIBRATION_FACTOR);
     }
@@ -308,7 +353,8 @@ mod tests {
 
     #[test]
     fn save_rejects_invalid_factors() {
-        let mut store = CalibrationStore::new(MemStorage::new(), SECTOR);
+        let mut store =
+            CalibrationStore::new(MemStorage::new(), SECTOR, DEFAULT_CALIBRATION_FACTOR);
         assert_eq!(store.save(0.0), Err(CalibrationError::InvalidCalibration));
         assert_eq!(
             store.save(f32::NAN),
@@ -318,7 +364,7 @@ mod tests {
 
     #[test]
     fn capacity_smaller_than_sector_is_a_flash_error() {
-        let mut store = CalibrationStore::new(MemStorage::new(), 128);
+        let mut store = CalibrationStore::new(MemStorage::new(), 128, DEFAULT_CALIBRATION_FACTOR);
         assert_eq!(store.load(), Err(CalibrationError::Flash));
         assert_eq!(store.save(0.08), Err(CalibrationError::Flash));
     }
@@ -353,7 +399,7 @@ mod tests {
 
     #[test]
     fn calibration_applies_tare_before_scaling() {
-        let mut cal = Calibration::new(MemStorage::new(), SECTOR);
+        let mut cal = Calibration::new(MemStorage::new(), SECTOR, DEFAULT_CALIBRATION_FACTOR);
         cal.set_tare(500);
         // (1500 - 500) counts * 0.08 g = 80 g = 0.08 kg
         assert!((cal.to_kg(1500) - 0.08).abs() < 1e-6);
@@ -363,7 +409,7 @@ mod tests {
 
     #[test]
     fn calibration_persists_and_reloads_the_factor() {
-        let mut cal = Calibration::new(MemStorage::new(), SECTOR);
+        let mut cal = Calibration::new(MemStorage::new(), SECTOR, DEFAULT_CALIBRATION_FACTOR);
         assert_eq!(cal.factor(), DEFAULT_CALIBRATION_FACTOR); // blank flash -> default
         cal.update_factor(0.05).unwrap();
         assert_eq!(cal.factor(), 0.05);
@@ -374,7 +420,7 @@ mod tests {
 
     #[test]
     fn calibration_apply_points_fits_and_stores() {
-        let mut cal = Calibration::new(MemStorage::new(), SECTOR);
+        let mut cal = Calibration::new(MemStorage::new(), SECTOR, DEFAULT_CALIBRATION_FACTOR);
         let factor = cal.apply_points(&[(0.0, 0.0), (200.0, 0.1)]).unwrap();
         assert!((factor - 0.5).abs() < 1e-4);
         assert_eq!(cal.factor(), factor);

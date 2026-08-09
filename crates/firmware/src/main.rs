@@ -200,6 +200,22 @@ async fn main(spawner: Spawner) -> ! {
     // before they will hand one back.
     let load_cell = sensor::build(parts.sensor_bus).await;
 
+    // Say so when the device is running on its driver's default factor rather
+    // than a fit against the cell actually attached. This is not a failure and
+    // nothing downstream can detect it: an uncalibrated board reports numbers
+    // that look entirely reasonable and are simply scaled wrong. `error` level
+    // for the same reason the test-mode banner uses it — it is the highest
+    // visibility defmt has, and a silently uncalibrated board is exactly the
+    // kind of thing that gets trusted.
+    if crimpdeq_core::sensor::LoadCell::is_uncalibrated(&load_cell) {
+        defmt::error!(
+            "UNCALIBRATED: no calibration in flash, using the {} driver's default factor {}. \
+             Reported kilograms are scaled from an assumed load cell. Run a calibration.",
+            sensor::SENSOR_NAME,
+            crimpdeq_core::sensor::LoadCell::current_calibration_factor(&load_cell)
+        );
+    }
+
     // The version is a build variable of *this* crate, so neither the board nor
     // the application can read it with `env!`. Publish it once, alongside the
     // identity it is reported with.

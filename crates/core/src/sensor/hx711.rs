@@ -37,6 +37,17 @@ use embedded_storage::Storage;
 use super::{LoadCell, assemble_i24};
 use crate::calibration::{Calibration, CalibrationError};
 
+/// Grams per raw count for an uncalibrated HX711.
+///
+/// This is the value the upstream firmware shipped, fitted empirically against
+/// its own cell at this driver's gain 64. It is kept exactly as it was — the
+/// default HX711 build must behave as it always has — and named here rather
+/// than in `crate::calibration` because grams per count is a property of *this*
+/// front end, not a constant of the system. See
+/// [`crate::calibration::DEFAULT_CALIBRATION_FACTOR`] for what assuming
+/// otherwise cost the ADS1220.
+pub const DEFAULT_CALIBRATION_FACTOR: f32 = 0.08;
+
 /// The most negative reading the part can produce.
 pub const HX711_MINIMUM: i32 = -(1 << 23);
 /// The most positive reading the part can produce.
@@ -137,7 +148,7 @@ where
             data,
             clock,
             delay,
-            calibration: Calibration::new(storage, sector_size),
+            calibration: Calibration::new(storage, sector_size, DEFAULT_CALIBRATION_FACTOR),
             gain_mode: GainMode::A64,
         };
         device.clock.set_low().map_err(Hx711Error::Pin)?;
@@ -305,6 +316,10 @@ where
         self.calibration.factor()
     }
 
+    fn is_uncalibrated(&self) -> bool {
+        self.calibration.is_uncalibrated()
+    }
+
     fn get_calibration_factor(&mut self) -> Result<f32, Self::Error> {
         Ok(self.calibration.stored_factor()?)
     }
@@ -397,7 +412,11 @@ mod tests {
             data,
             clock,
             delay: NoopDelay::new(),
-            calibration: Calibration::new(MemStorage::new(), MemStorage::SECTOR),
+            calibration: Calibration::new(
+                MemStorage::new(),
+                MemStorage::SECTOR,
+                DEFAULT_CALIBRATION_FACTOR,
+            ),
             gain_mode: GainMode::A64,
         }
     }
@@ -594,7 +613,11 @@ mod tests {
             data: PinMock::new(&[]),
             clock: PinMock::new(&[]),
             delay: SuspendingDelay,
-            calibration: Calibration::new(MemStorage::new(), MemStorage::SECTOR),
+            calibration: Calibration::new(
+                MemStorage::new(),
+                MemStorage::SECTOR,
+                DEFAULT_CALIBRATION_FACTOR,
+            ),
             gain_mode: GainMode::A64,
         };
 

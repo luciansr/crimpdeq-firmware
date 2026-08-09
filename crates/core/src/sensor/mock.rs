@@ -55,7 +55,11 @@ impl<S: Storage> MockLoadCell<S> {
     pub fn new(config: WaveformConfig, sample_rate_hz: u32, storage: S, sector_size: u32) -> Self {
         Self {
             generator: WaveformGenerator::new(config, sample_rate_hz),
-            calibration: Calibration::new(storage, sector_size),
+            calibration: Calibration::new(
+                storage,
+                sector_size,
+                crate::calibration::DEFAULT_CALIBRATION_FACTOR,
+            ),
         }
     }
 

@@ -12,6 +12,17 @@ use crate::calibration::{Calibration, CalibrationError};
 /// Default 7-bit I2C address of the NAU7802.
 pub const DEFAULT_ADDRESS: u8 = 0x2A;
 
+/// Grams per raw count for an uncalibrated NAU7802.
+///
+/// **Inherited, not derived.** This is the value every driver shared before the
+/// default became per-driver, and it is kept unchanged so this driver's
+/// behaviour does not move as a side effect of fixing the ADS1220's. The
+/// NAU7802 has not been characterised against a real cell here, so unlike
+/// `ads1220::DEFAULT_CALIBRATION_FACTOR` there is no derivation to show — which
+/// is exactly why a device on it reports
+/// [`Calibration::is_uncalibrated`](crate::calibration::Calibration::is_uncalibrated).
+pub const DEFAULT_CALIBRATION_FACTOR: f32 = 0.08;
+
 // Registers.
 const REG_PU_CTRL: u8 = 0x00;
 const REG_CTRL1: u8 = 0x01;
@@ -157,7 +168,7 @@ where
         storage: S,
         sector_size: u32,
     ) -> Result<Self, Nau7802Error<E>> {
-        let calibration = Calibration::new(storage, sector_size);
+        let calibration = Calibration::new(storage, sector_size, DEFAULT_CALIBRATION_FACTOR);
         let mut device = Self {
             i2c,
             delay,
@@ -297,6 +308,10 @@ where
         self.calibration.factor()
     }
 
+    fn is_uncalibrated(&self) -> bool {
+        self.calibration.is_uncalibrated()
+    }
+
     fn get_calibration_factor(&mut self) -> Result<f32, Self::Error> {
         Ok(self.calibration.stored_factor()?)
     }
@@ -332,7 +347,11 @@ mod tests {
             i2c,
             delay: NoopDelay::new(),
             address: DEFAULT_ADDRESS,
-            calibration: Calibration::new(MemStorage::new(), MemStorage::SECTOR),
+            calibration: Calibration::new(
+                MemStorage::new(),
+                MemStorage::SECTOR,
+                DEFAULT_CALIBRATION_FACTOR,
+            ),
         }
     }
 

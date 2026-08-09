@@ -89,6 +89,21 @@ pub trait LoadCell {
     /// The calibration factor currently held in memory.
     fn current_calibration_factor(&self) -> f32;
 
+    /// Whether this device is running on its driver's *default* factor.
+    ///
+    /// True means flash held no fitted calibration, so reported kilograms come
+    /// from an assumed cell rather than a measurement of the one attached. Worth
+    /// surfacing loudly at startup: the numbers look entirely reasonable and are
+    /// simply scaled wrong, which no downstream check can distinguish from a
+    /// correct reading.
+    ///
+    /// Defaults to `false` for drivers with no persisted calibration at all —
+    /// notably the mock, whose factor is by construction the one it generates
+    /// against.
+    fn is_uncalibrated(&self) -> bool {
+        false
+    }
+
     /// The persisted calibration factor (falls back to the default).
     fn get_calibration_factor(&mut self) -> Result<f32, Self::Error>;
 

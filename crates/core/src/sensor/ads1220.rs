@@ -24,6 +24,42 @@ const REG2_RATIOMETRIC: u8 = 0b01 << 6;
 /// Register 3: default (no IDAC, DRDY on the dedicated pin).
 const REG3_DEFAULT: u8 = 0x00;
 
+/// Rated capacity of the load cell this driver's default factor assumes, in kg.
+///
+/// **Change this if your cell is not 100 kg.** Nothing in the repo documented a
+/// cell before this constant existed, which is why the default factor was
+/// inherited folklore rather than a derivation. 100 kg matches
+/// `crimpdeq_core::status::FULL_SCALE_KG`, the only capacity-shaped number the
+/// firmware already had.
+pub const CELL_CAPACITY_KG: f32 = 100.0;
+
+/// Rated output of the load cell this driver's default factor assumes, in mV/V.
+///
+/// 2.0 mV/V is the near-universal rating for a strain-gauge bridge.
+pub const CELL_SENSITIVITY_MV_PER_V: f32 = 2.0;
+
+/// Grams per raw count for an uncalibrated ADS1220, derived rather than inherited.
+///
+/// The excitation cancels, which is the point of the ratiometric wiring: the
+/// bridge outputs `V_exc * S` at rated load and the converter's full scale is
+/// `V_exc / gain`, so the ratio — and therefore the count — depends on neither.
+///
+/// ```text
+/// counts_per_kg = (S_mV_per_V / 1000) * gain * 2^23 / capacity_kg
+///               = (2.0 / 1000) * 128 * 8_388_608 / 100
+///               = 21_474.8 counts/kg
+/// factor        = 1000 g / 21_474.8 counts = 0.04657 g/count
+/// ```
+///
+/// This driver used to inherit 0.08, which is the HX711-at-gain-64 value: right
+/// for that front end, wrong here by nearly a factor of two, and wrong in the
+/// one way nothing catches — a plausible number, scaled.
+///
+/// It is still only a starting point. A real cell's sensitivity is within a few
+/// percent of nominal, not exact, so a device on this factor is uncalibrated and
+/// [`Calibration::is_uncalibrated`] says so.
+pub const DEFAULT_CALIBRATION_FACTOR: f32 = 0.046_566_13;
+
 const TARING_SAMPLES: usize = 16;
 const CALIBRATION_SAMPLES: usize = 100;
 const RESET_DELAY_US: u32 = 500;
@@ -196,7 +232,7 @@ where
         storage: S,
         sector_size: u32,
     ) -> Result<Self, Ads1220Error<SpiE, PinE>> {
-        let calibration = Calibration::new(storage, sector_size);
+        let calibration = Calibration::new(storage, sector_size, DEFAULT_CALIBRATION_FACTOR);
         let mut device = Self {
             spi,
             drdy,
@@ -293,6 +329,10 @@ where
         self.calibration.factor()
     }
 
+    fn is_uncalibrated(&self) -> bool {
+        self.calibration.is_uncalibrated()
+    }
+
     fn get_calibration_factor(&mut self) -> Result<f32, Self::Error> {
         Ok(self.calibration.stored_factor()?)
     }
@@ -331,7 +371,11 @@ mod tests {
             spi,
             drdy,
             delay: NoopDelay::new(),
-            calibration: Calibration::new(MemStorage::new(), MemStorage::SECTOR),
+            calibration: Calibration::new(
+                MemStorage::new(),
+                MemStorage::SECTOR,
+                DEFAULT_CALIBRATION_FACTOR,
+            ),
         }
     }
 
@@ -385,6 +429,50 @@ mod tests {
         for rate in [SampleRate::Sps90, SampleRate::Sps330, SampleRate::Sps1000] {
             assert_eq!(rate.mode(), MODE_NORMAL, "{rate:?} must stay normal");
         }
+    }
+
+    /// The default factor must follow from the formula in its own docs, not
+    /// from whatever number happened to be typed. If someone changes the assumed
+    /// cell, this fails until the constant is re-derived — which is the point:
+    /// an uncalibrated device reports plausible, wrongly-scaled kilograms, and
+    /// no downstream assertion can tell.
+    #[test]
+    fn the_default_factor_is_derived_from_the_assumed_cell() {
+        let gain = 128.0f32;
+        let full_scale_counts = (1u32 << 23) as f32;
+        let counts_per_kg =
+            (CELL_SENSITIVITY_MV_PER_V / 1000.0) * gain * full_scale_counts / CELL_CAPACITY_KG;
+        let derived = 1000.0 / counts_per_kg;
+
+        assert!(
+            (DEFAULT_CALIBRATION_FACTOR - derived).abs() < 1e-6,
+            "constant {DEFAULT_CALIBRATION_FACTOR} does not match derived {derived}"
+        );
+        // And it is emphatically not the HX711's, which is what it used to be.
+        assert!(
+            (DEFAULT_CALIBRATION_FACTOR - crate::sensor::hx711::DEFAULT_CALIBRATION_FACTOR).abs()
+                > 0.03,
+            "the ADS1220 default drifted back towards the HX711's"
+        );
+    }
+
+    /// A board with blank calibration flash is *uncalibrated*, and has to say so.
+    #[test]
+    fn a_blank_flash_leaves_the_driver_uncalibrated_until_a_fit_lands() {
+        let mut dev = device(SpiMock::new(&[]), PinMock::new(&[]));
+        assert!(dev.calibration.is_uncalibrated());
+        assert_eq!(dev.calibration.factor(), DEFAULT_CALIBRATION_FACTOR);
+
+        dev.calibration.update_factor(0.05).unwrap();
+        assert!(!dev.calibration.is_uncalibrated());
+
+        // Restoring the default is not a calibration either.
+        dev.calibration.reset_to_default().unwrap();
+        assert!(dev.calibration.is_uncalibrated());
+        assert_eq!(dev.calibration.factor(), DEFAULT_CALIBRATION_FACTOR);
+
+        dev.spi.done();
+        dev.drdy.done();
     }
 
     #[test]

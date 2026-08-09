@@ -348,6 +348,7 @@ dependencies = [
  "cortex-m-rt",
  "crimpdeq-board-nrf52840-xiao",
  "crimpdeq-core",
+ "defmt 1.1.1",
  "defmt-rtt",
  "embassy-executor",
  "embassy-time",
