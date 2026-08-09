@@ -21,6 +21,8 @@ This firmware target uses a Seeed Studio XIAO nRF52840 or XIAO nRF52840 Sense an
 
 The HX711 and ADS1220 intentionally share D2/D3 because only one sensor is compiled into an image.
 
+**This table is the digital side only.** Every converter here also needs its analog side wired — excitation, the differential signal pair, and for the ADS1220 a reference tied to the excitation rails. The ADS1220 in particular will answer on SPI and return meaningless numbers if REFP0/REFN0 are left unconnected, with nothing in the firmware able to tell. See [ADS1220](ads1220.md).
+
 The external addressable RGB LED is powered from 3.3 V and GND and takes its data from D6. The `status-led` feature also drives the XIAO's built-in RGB LED.
 
 ## Power and battery measurement
