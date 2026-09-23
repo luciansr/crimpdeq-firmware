@@ -142,11 +142,12 @@ why host-testable logic lives in `crates/core`, which is `std` under `cfg(test)`
   unless Developer Mode and `core.symlinks` are on. The fix is one junction, in
   `HANDOFF_NRF52840.md`. Linux and macOS need nothing.
 - Nordic's controller bindings run bindgen, which needs libclang **and** the
-  freestanding C headers clang ships in its resource directory. The vendored
-  libclang (`target/tools/libclang`) is the pip wheel: DLL only. `tools/clang-freestanding/`
+  freestanding C headers clang ships in its resource directory. `tools/clang-freestanding/`
   supplies the headers nrfxlib needs, and `crates/firmware/.cargo/config.toml` points
-  `CPATH`/`LIBCLANG_PATH` at them — so no system clang install is required and no
-  environment setup is needed to build.
+  `CPATH` at them. libclang itself comes from the system (`libclang-dev` on Linux,
+  Xcode tools or `brew install llvm` on macOS); where it is not on the default search
+  path, set `LIBCLANG_PATH` in your shell. It is deliberately **not** set in the
+  config file: a machine-specific path there breaks every other machine and CI.
 - `cortex-m-rt` needs the **`set-vtor`** feature. The factory bootloader jumps to
   the application without pointing VTOR at its vector table, so without it `main`
   runs but no interrupt handler is ever reached — USB never enumerates and every
@@ -596,24 +597,33 @@ sleep, which is why "off" and "stranded in deep sleep" look the same.
 
 ## Building for production
 
-The default feature set is a **bring-up** configuration, not a shipping one. Two
-of its features cost real battery life and neither is wanted on a sealed device:
+The default feature set is a **bring-up** configuration. For a device that runs on
+its battery, pick the sensor and the lights explicitly. For example, an HX711 with
+only the onboard RGB (swap the sensor features for your converter):
 
 ```bash
 cd crates/firmware
 cargo build --release --no-default-features \
-  --features board-xiao-nrf52840,sensor-ads1220,ads-rate-350,status-led-onboard
+  --features board-xiao-nrf52840,sensor-hx711,status-led-onboard,usb-diag
 ```
 
-What that leaves out, and why:
+Or an ADS1220 in turbo mode:
 
-- **`usb-diag`.** It holds HFXO on for USBD, which is by far the largest
-  avoidable draw in the image — bigger than the LED and the battery divider
-  combined. It is default-on because this board has no USB Serial/JTAG peripheral
-  and no SWD probe attached, so it is currently the *only* way to see what the
-  firmware is doing; dropping it from `default` while the port is still being
-  brought up would take the one diagnostic channel with it. Drop it per-build
-  instead, and only once a configuration has been validated with it on.
+```bash
+cd crates/firmware
+cargo build --release --no-default-features \
+  --features board-xiao-nrf52840,sensor-ads1220,ads-rate-350,status-led-onboard,usb-diag
+```
+
+What differs from the default set, and why:
+
+- **`usb-diag` can stay.** It used to hold HFXO on for USBD for the life of the
+  program — by far the largest avoidable draw in the image. The request is now
+  held only while USB power is present (`usb_diag::usb_power_task`), and safe mode
+  only parks the board when USB power is present too, so on battery the console
+  costs a 1 Hz watchdog feed and nothing else. Leaving it in keeps the console,
+  retained panics and button-free flashing whenever the device is plugged in.
+  Drop it only if you want the smallest possible image.
 - **`status-led-external`.** Nothing breaks with the WS2812 feature on and no LED
   fitted, but the image carries the encoder, holds PWM0, and drives D6 at 800 kHz
   into open air 30 times a second.

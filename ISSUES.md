@@ -246,17 +246,22 @@ thing upstream of it.
 
 ---
 
-## 4. The idle timeout runs while a client is connected — *behavioural*
+## 4. The idle timeout ran while a client was connected — *fixed*
 
-`deep_sleep_task` checks only that no measurement is running, so the 4-minute
-timer keeps counting with a client attached (`Device idle for … (connected: true)`).
+`deep_sleep_task` checked only that no measurement was running, so the 4-minute
+timer kept counting with a client attached (`Device idle for … (connected: true)`).
 Connect from an app, spend four minutes in its UI without issuing a command, and
-the device sleeps mid-session — with the same no-wake-source consequence as
+the device slept mid-session — with the same no-wake-source consequence as
 issue 1.
 
-Making an active connection count as activity is a one-line change. It is left
-open deliberately: it costs battery life on a device left connected, and that is a
-product decision.
+**Fixed.** `app::sleep` now treats a connected client as activity, exactly as it
+treats a measurement in progress, and the timer restarts from the disconnect
+(`DeviceState::on_ble_disconnected` records activity). The cost is battery life
+on a device left connected with nothing happening; that is the trade chosen,
+because a device that switches itself off under a user who is still using it,
+and cannot switch itself back on, is worse. Covered by
+`a_connected_client_holds_off_the_idle_timeout` and
+`the_idle_timeout_starts_over_when_the_client_disconnects`.
 
 **Related:** [`docs/testing/tindeq-api-audit.md`](docs/testing/tindeq-api-audit.md) §2 and §3.
 
@@ -386,3 +391,41 @@ is why `led-self-test` now drives both indicators and its module docs carry the
 diagnosis order. The general lesson is the one this repo keeps relearning: when
 a symptom points at hardware you cannot see, check that the diagnostic aimed at
 that hardware actually runs before believing what it implies.
+
+---
+
+## 7. Calibration writes erased flash underneath the radio — *fixed, not yet run on a board*
+
+`storage::FlashStorage::write` erased and wrote the calibration page directly
+through `NVMC`. A page erase stalls the CPU for up to ~85 ms, and the stall
+includes every interrupt handler, because they execute from the flash that is
+busy — so MPSL's radio and timer handlers froze too. Calibration commands only
+arrive over a live connection, so the likely outcome was an MPSL assert and a
+reset *between* the erase and the write: the old factor gone, the new one never
+written. The comment claiming "the radio is unaffected" was wrong.
+
+**Fixed** by writing through `nrf_mpsl::Flash`, which does the erase and write
+inside an MPSL timeslot the radio is not using. MPSL is now initialised with one
+timeslot session. The storage port stays synchronous for `crimpdeq-core`: a write
+is staged in RAM and made durable by `storage::storage_task`; reads see the staged
+blob until it lands, and `flush_pending` (called before System OFF) waits for it.
+
+**To verify on hardware:** connect, add two calibration points, disconnect,
+power-cycle, and confirm `GetCalibration` returns the new factor and the boot log
+has no `UNCALIBRATED` line.
+
+---
+
+## 8. One panic left the device dead until all power was removed — *fixed*
+
+A panic or fault retains a crash record and resets; the next boot saw it and
+entered safe mode, which runs the USB console and never starts BLE. That held in
+**every** build, including one without `usb-diag`, where nothing could ever send
+the `clear` that leaves safe mode. The record survives a pin reset, so pressing
+reset put the board straight back into safe mode.
+
+**Fixed.** Safe mode is entered only when `usb-diag` is compiled in **and** USB
+power is present — i.e. when a host could actually use it. Otherwise the boot is
+`BootDecision::Recovered`: it logs that the previous boot failed and boots
+normally. The record is kept for this boot's journal and cleared by
+`boot_completed`.
