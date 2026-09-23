@@ -22,7 +22,7 @@ use crimpdeq_core::progressor::{
     is_placeholder_device_id,
     parse_device_id,
 };
-use defmt::{error, info};
+use defmt::{error, info, warn};
 use embassy_executor::Spawner;
 #[cfg(feature = "usb-diag")]
 use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
@@ -421,6 +421,15 @@ impl Board {
         // nothing else keeps the path that accepts `dfu` independent of whatever
         // broke, which is the whole point: a board that cannot boot must still
         // be flashable without touching it.
+        if let usb_diag::BootDecision::Recovered(reason) = boot {
+            // Nobody is attached to diagnose it, so retry instead of parking.
+            // See `BootDecision::Recovered`.
+            warn!(
+                "previous boot failed ({}); no host attached, booting normally",
+                defmt::Debug2Format(&reason)
+            );
+            diag!("boot: previous boot failed; no host attached, booting normally");
+        }
         if let usb_diag::BootDecision::SafeMode(reason) = boot {
             match reason {
                 usb_diag::SafeModeReason::Panic => {

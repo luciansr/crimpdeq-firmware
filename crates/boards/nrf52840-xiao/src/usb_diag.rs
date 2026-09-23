@@ -97,7 +97,7 @@ const WATCHDOG_SECONDS: u32 = 30;
 const WATCHDOG_TICKS: u32 = WATCHDOG_SECONDS * 32_768;
 
 /// Why this boot is running the console instead of the application.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SafeModeReason {
     /// The previous boot panicked; its message is in the retained record.
     Panic,
@@ -209,6 +209,16 @@ pub enum BootDecision {
     Normal,
     /// Run the console only. Do not touch the SoftDevice or the sensors.
     SafeMode(SafeModeReason),
+    /// The previous boot failed, but nobody is attached to diagnose it, so boot
+    /// the application normally anyway.
+    ///
+    /// Safe mode only helps when a host can reach the console: it parks the
+    /// board without BLE until someone sends `clear` or `dfu`. On a device in
+    /// use — running on its battery, or built without `usb-diag` — that turned a
+    /// single panic into a board that looked dead, and pressing reset did not
+    /// help because the retained record survives a pin reset. Only removing all
+    /// power recovered it. A device nobody is debugging should retry instead.
+    Recovered(SafeModeReason),
 }
 
 #[repr(C, align(4))]
@@ -536,6 +546,18 @@ pub fn begin_boot() -> BootDecision {
         BootDecision::Normal
     };
 
+    // Safe mode is for a board on a bench with a host to talk to. Without the
+    // console compiled in, or without USB power, nothing can ever send `clear`,
+    // so park only when both are present. The record is left intact so this
+    // boot's journal still captures what went wrong; `boot_completed` clears
+    // the panic once the retry has succeeded.
+    let decision = match decision {
+        BootDecision::SafeMode(reason) if !cfg!(feature = "usb-diag") || !read_vbus().0 => {
+            BootDecision::Recovered(reason)
+        }
+        other => other,
+    };
+
     // SAFETY: as above.
     unsafe {
         (*record).magic = RECORD_MAGIC;
@@ -568,6 +590,10 @@ pub fn boot_completed() {
     // SAFETY: called from `main` once initialization is complete.
     unsafe {
         (*record()).boot_state = BOOT_COMPLETE;
+        // A panic that led to `BootDecision::Recovered` has been retried
+        // successfully and journaled; leaving it set would send the next reset
+        // with USB attached into safe mode over a failure already survived.
+        (*record()).has_panic = 0;
     }
     compiler_fence(Ordering::SeqCst);
     disarm_bootloader_on_reset();
