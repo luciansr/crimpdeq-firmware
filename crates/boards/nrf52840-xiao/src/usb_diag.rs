@@ -840,6 +840,51 @@ pub async fn vbus_poll_task(vbus: &'static SoftwareVbusDetect, initial: (bool, b
     }
 }
 
+/// [`vbus_poll_task`] for the application, which also owns USBD's crystal.
+///
+/// Requests HFXO from MPSL when USB power appears and releases it when USB
+/// power goes, so the diagnostics console costs next to nothing on battery. Starts
+/// from "no VBUS" and reports `initial` on its first pass, so the crystal is
+/// always running before USBD is told it may power up.
+#[embassy_executor::task]
+pub async fn usb_power_task(
+    vbus: &'static SoftwareVbusDetect,
+    mpsl: &'static nrf_mpsl::MultiprotocolServiceLayer<'static>,
+    initial: (bool, bool),
+) {
+    let (mut detected_seen, mut ready_seen) = (false, false);
+    // Held only while USB power is present. See `hold_hfclk_while_powered`.
+    let mut hfclk: Option<nrf_mpsl::Hfclk> = None;
+    let mut first = true;
+    loop {
+        let (detected, ready) = if first { initial } else { read_vbus() };
+        first = false;
+
+        if detected != detected_seen {
+            if detected && hfclk.is_none() {
+                // The crystal first: USBD powers up as soon as it is told VBUS
+                // is ready, and it cannot run from the RC oscillator.
+                hfclk = hold_hfclk_while_powered(mpsl).await;
+            }
+            vbus.detected(detected);
+            if !detected {
+                // Unplugged: release the crystal so MPSL can stop it between
+                // radio events. This is what makes `usb-diag` free on battery.
+                drop(hfclk.take());
+            }
+            detected_seen = detected;
+            // `detected()` clears the ready flag, so it has to be re-reported.
+            ready_seen = false;
+        }
+        if detected && ready && !ready_seen {
+            vbus.ready();
+            ready_seen = true;
+        }
+
+        Timer::after(Duration::from_millis(50)).await;
+    }
+}
+
 /// Build the USB device and start the console task.
 ///
 /// The caller owns interrupt binding (and therefore the `Irqs` struct), so it
@@ -882,6 +927,35 @@ pub fn start(spawner: Spawner, driver: UsbDriver, serial: &'static str) -> Resul
     Ok(())
 }
 
+/// Request the high-frequency crystal for USBD, and wait until it runs.
+///
+/// USBD cannot run from the internal oscillator, and MPSL stops HFXO whenever
+/// the radio is idle — which would take the console down at exactly the moments
+/// worth watching. MPSL owns the clock, so this goes through its request API
+/// rather than poking `CLOCK` behind its back.
+///
+/// The guard is held by [`usb_power_task`] **only while USB power is present**.
+/// It used to be leaked at boot and held forever, which kept HFXO running on
+/// battery too — by far the largest avoidable draw in the image, and the reason
+/// `usb-diag` could not ship. With no cable there is no host to talk to, so the
+/// crystal is released and the console is close to free to leave compiled in.
+async fn hold_hfclk_while_powered(
+    mpsl: &'static nrf_mpsl::MultiprotocolServiceLayer<'static>,
+) -> Option<nrf_mpsl::Hfclk> {
+    match mpsl.request_hfclk().await {
+        Ok(guard) => {
+            if let Err(error) = nrf_mpsl::Hfclk::wait().await {
+                crate::diag!("usb: hfclk did not start ({:?})", error);
+            }
+            Some(guard)
+        }
+        Err(error) => {
+            crate::diag!("usb: hfclk request failed ({:?})", error);
+            None
+        }
+    }
+}
+
 /// Hold the high-frequency crystal on for USBD, for as long as the guard lives.
 ///
 /// USBD cannot run from the internal oscillator, and MPSL stops HFXO whenever
@@ -889,6 +963,9 @@ pub fn start(spawner: Spawner, driver: UsbDriver, serial: &'static str) -> Resul
 /// worth watching. MPSL owns the clock now, so this goes through its request
 /// API rather than poking `CLOCK` behind its back. The guard is deliberately
 /// leaked: the console is wanted for the life of the program.
+///
+/// Bench binaries only. The application uses [`usb_power_task`], which holds
+/// the crystal only while USB power is present.
 pub async fn hold_hfclk_for_usb(mpsl: &'static nrf_mpsl::MultiprotocolServiceLayer<'static>) {
     match mpsl.request_hfclk().await {
         Ok(guard) => core::mem::forget(guard),

@@ -59,10 +59,13 @@ report-rate-1000 = ["crimpdeq-board-nrf52840-xiao/report-rate-1000"]
 
 # USB CDC diagnostics console: live log lines, retained panics, safe mode, and
 # 1200-baud/`dfu` entry into the factory bootloader so flashing needs no button
-# press. Default-on for the nRF52840 bring-up — the board has no USB
-# Serial/JTAG peripheral and no probe is attached, so this is the only way to
-# see what the firmware is doing. It holds HFXO on for USBD, so take it out of
-# `default` before shipping on battery.
+# press. Default-on: the board has no USB Serial/JTAG peripheral and no probe is
+# attached, so this is the only way to see what the firmware is doing.
+#
+# Safe to ship on battery. The HFXO request USBD needs is held only while USB
+# power is present (`usb_diag::usb_power_task`), and safe mode only parks the
+# board when USB power is present too, so on battery it costs a 1 Hz watchdog
+# feed and nothing else.
 usb-diag = ["crimpdeq-board-nrf52840-xiao/usb-diag"]
 # Status indicators, one feature per light. Each is its own peripheral, its own
 # pins and its own brightness, so a production board that fits only the onboard

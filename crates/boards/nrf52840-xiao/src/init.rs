@@ -383,12 +383,10 @@ impl Board {
             static VBUS: static_cell::StaticCell<SoftwareVbusDetect> =
                 static_cell::StaticCell::new();
             let vbus: &'static SoftwareVbusDetect =
-                VBUS.init(SoftwareVbusDetect::new(initial_vbus.0, initial_vbus.1));
-            spawner.spawn(usb_diag::vbus_poll_task(vbus, initial_vbus).unwrap());
-            // MPSL stops HFXO whenever the radio is idle; USBD cannot run
-            // without it, so the console holds a request open for the life of
-            // the program.
-            usb_diag::hold_hfclk_for_usb(mpsl).await;
+                VBUS.init(SoftwareVbusDetect::new(false, false));
+            // The task also holds HFXO for USBD, but only while USB power is
+            // present, so the console costs next to nothing on battery.
+            spawner.spawn(usb_diag::usb_power_task(vbus, mpsl, initial_vbus).unwrap());
             let driver = embassy_nrf::usb::Driver::new(peripherals.USBD, Irqs, vbus);
             usb_diag::start(spawner, driver, device_name).expect("USB console task");
             spawner.spawn(usb_diag::watchdog_task().unwrap());
