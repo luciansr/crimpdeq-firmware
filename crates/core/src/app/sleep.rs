@@ -104,10 +104,11 @@ impl<C: Clock, S: StateCell, P: PowerControl, D: DelayNs> Sleep<C, S, P, D> {
     /// Reconsider once, then wait out the poll interval.
     pub async fn step(&mut self) -> Step {
         let now = self.clock.now_ms();
-        let (sleep_state, measurement_status, idle_ms) = self.state.with(|state| {
+        let (sleep_state, measurement_status, connected, idle_ms) = self.state.with(|state| {
             (
                 state.sleep_state,
                 state.measurement_status,
+                state.is_ble_connected(),
                 state.get_inactivity_elapsed_ms(now),
             )
         });
@@ -118,6 +119,12 @@ impl<C: Clock, S: StateCell, P: PowerControl, D: DelayNs> Sleep<C, S, P, D> {
             SleepState::Awake if measurement_status != MeasurementTaskStatus::Disabled => {
                 Step::Awake { idle_ms }
             }
+            // So is a connected client. An app open between hangs sends nothing
+            // for minutes at a time, and System OFF arms no wake source, so
+            // timing out here powered the device off under a user who was still
+            // using it. The clock restarts from the disconnect instead
+            // (`DeviceState::on_ble_disconnected` records activity).
+            SleepState::Awake if connected => Step::Awake { idle_ms },
             SleepState::Awake if idle_ms >= self.policy.idle_timeout_ms => {
                 if self.policy.sleep_when_idle {
                     self.state
@@ -256,6 +263,48 @@ mod tests {
         assert_eq!(
             harness.state.with(|state| state.sleep_state),
             SleepState::Awake
+        );
+    }
+
+    #[test]
+    fn a_connected_client_holds_off_the_idle_timeout() {
+        // An app left open between hangs sends nothing for minutes; the device
+        // must not power off under it.
+        let harness = Harness::new();
+        harness.state.with_mut(|state| state.on_ble_connected(0));
+        let mut sleep = harness.loop_(Policy::PRODUCTION);
+
+        harness.time.set(IDLE_TIMEOUT_MS * 3);
+        assert!(matches!(
+            pollster::block_on(sleep.step()),
+            Step::Awake { .. }
+        ));
+        assert_eq!(
+            harness.state.with(|state| state.sleep_state),
+            SleepState::Awake
+        );
+    }
+
+    #[test]
+    fn the_idle_timeout_starts_over_when_the_client_disconnects() {
+        let harness = Harness::new();
+        harness.state.with_mut(|state| state.on_ble_connected(0));
+        let disconnected_at = IDLE_TIMEOUT_MS * 3;
+        harness
+            .state
+            .with_mut(|state| state.on_ble_disconnected(disconnected_at));
+        let mut sleep = harness.loop_(Policy::PRODUCTION);
+
+        harness.time.set(disconnected_at + IDLE_TIMEOUT_MS - 1);
+        assert!(matches!(
+            pollster::block_on(sleep.step()),
+            Step::Awake { .. }
+        ));
+
+        harness.time.set(disconnected_at + IDLE_TIMEOUT_MS);
+        assert_eq!(
+            pollster::block_on(sleep.step()),
+            Step::RequestedSleep(SleepReason::IdleTimeout)
         );
     }
 
