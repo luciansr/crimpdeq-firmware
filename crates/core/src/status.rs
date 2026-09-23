@@ -395,10 +395,12 @@ mod tests {
     /// leave implicit.
     #[test]
     fn the_indicator_warns_before_the_protocol_shuts_the_device_down() {
-        assert!(
-            INDICATOR_LOW_BATTERY_MV > crate::battery::LOW_BATTERY_MV,
-            "the LED must warn above the shutdown threshold"
-        );
+        const {
+            assert!(
+                INDICATOR_LOW_BATTERY_MV > crate::battery::LOW_BATTERY_MV,
+                "the LED must warn above the shutdown threshold"
+            );
+        }
     }
 
     #[test]
