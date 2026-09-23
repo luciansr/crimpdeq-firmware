@@ -423,11 +423,11 @@ session before this changed. A test-mode build logs
 Same reasoning as the battery: on a board that exists to be tested, a sleep nobody
 asked for costs a physical unplug.
 
-**A client's explicit `Shutdown` (`0x6E`) still sleeps**, in every build. That is
-ISSUES.md §1 and is deliberately untouched here — it is a protocol behaviour, not
-a bench concession, and app.crimpdeq.com sends it as disconnect cleanup. If a
-test-mode board disappears right after an app disconnects, this is why; the idle
-timeout is no longer a candidate.
+**A client's explicit `Shutdown` (`0x6E`) no longer powers the device off**, in
+any build. app.crimpdeq.com sends it as disconnect cleanup, so obeying it
+literally stranded the device. It now stops any measurement and leaves the device
+idle; `ON_SHUTDOWN` in `crates/firmware/src/main.rs` restores the literal
+behaviour for a build with no physical switch. See ISSUES.md §1.
 
 ```bash
 cd crates/firmware
@@ -655,9 +655,10 @@ one thing that *does* show up is the external LED, which is why
 Re-measure with the ELF section and symbol tables rather than the file size:
 the on-disk ELF is ~4 MB and almost all of that is debug info.
 
-Still open and *not* handled by a build flag: a client's `Shutdown` (`0x6E`)
-enters System OFF with no wake source armed, so a routine app disconnect needs a
-power cycle. That is [`ISSUES.md`](ISSUES.md) §1 and a product decision.
+Still open and *not* handled by a build flag: System OFF arms no wake source, so
+once the idle timeout powers the device down (4 minutes with no client connected
+and nothing measuring), it needs the power switch or the reset button to come
+back. See [`ISSUES.md`](ISSUES.md) §1.
 
 ## Hardware / wiring
 
@@ -761,10 +762,29 @@ default build is XIAO nRF52840 + HX711 + both status LEDs.
 
    Host tests 314 -> 333.
 
+9. **`claude/latest-version-branch-giq541`** — fixes from a review for use on a
+   real device. All host-verified and built across the configurations CI checks,
+   **none yet run on hardware**:
+
+   - **`fix(storage)`** — calibration writes go through `nrf_mpsl::Flash` inside
+     an MPSL timeslot instead of a direct NVMC erase that stalled the radio's
+     interrupts for ~85 ms (ISSUES.md §7).
+   - **`fix(boot)`** — safe mode only when `usb-diag` is built in **and** USB
+     power is present; otherwise a failed boot retries normally
+     (`BootDecision::Recovered`, ISSUES.md §8).
+   - **`fix(usb-diag)`** — HFXO is held for USBD only while USB power is present,
+     so `usb-diag` can ship on a battery device.
+   - **`fix(sleep)`** — a connected client holds off the idle timeout
+     (ISSUES.md §4).
+   - **`build`** — `LIBCLANG_PATH` is no longer pinned to a machine-local path.
+
+   Host tests 336 -> 338 in `crates/core`.
+
 ## Current state, open defects and open questions
 
 Branch `refactor/controller-layers` carries the controller/application split and is
-**committed** (not pushed). Host tests: **333** in `crates/core` plus **9** in
+pushed; `claude/latest-version-branch-giq541` adds step 9 on top. Host tests:
+**338** in `crates/core` plus **9** in
 `crates/layering`; all eighteen firmware configurations build and are clippy clean
 at `-D warnings`, and both bench binaries build (they did not, until now).
 
@@ -793,8 +813,9 @@ Two things to know before running the suite here:
   `CRIMPDEQ_HIL_NO_FLASH=1`, and see `HANDOFF_NRF52840.md` for the fix — the
   harness should take the controller type and dispatch to the DFU + USB-console
   path that `--bin flash` and `--bin monitor` already implement.
-- **The first boot after a flash lands in safe mode**, because the retained
-  record survives DFU with `BOOT_IN_PROGRESS` set. Clear it with
+- **The first boot after a flash lands in safe mode** when USB is attached,
+  because the retained record survives DFU with `BOOT_IN_PROGRESS` set. (On
+  battery, or without `usb-diag`, it boots normally instead — ISSUES.md §8.) Clear it with
   `cargo run -p crimpdeq-hil --bin monitor -- --send clear`.
 
 [`HANDOFF_NRF52840.md`](HANDOFF_NRF52840.md) carries the detail and the ordered
@@ -805,10 +826,10 @@ next steps. Read it before touching this port.
 **[`ISSUES.md`](ISSUES.md) is the list**, one issue per section, each written to be
 raised upstream on its own with its capture or failing test attached. Currently:
 
-1. **A client's Shutdown command strands the device** — *confirmed, high impact*.
-   app.crimpdeq.com sends `0x6E` as disconnect cleanup; the firmware enters
-   System OFF with no GPIO wake source, so a routine app disconnect requires
-   reset, SWD, or a power cycle.
+1. **A client's Shutdown command stranded the device** — **fixed**. `0x6E` now
+   stops measuring and idles instead of entering System OFF (`ON_SHUTDOWN` in
+   `main.rs`). System OFF still arms no wake source, so the idle timeout's power-off
+   still needs the switch or reset.
 2. **Every StartMeasurement is immediately followed by StopMeasurement** —
    *confirmed*. The link is healthy and every command arrives; the client cancels
    the run before it can report. This is what "the board ignores my Measure
@@ -818,8 +839,8 @@ raised upstream on its own with its capture or failing test attached. Currently:
 3. **A run's timestamps do not start at zero** — **fixed**, root cause below;
    ISSUES.md §3 carries the full account. Test-mode only: it was the mock's
    pacer, and no production build could reach it.
-4. **The idle timeout runs while connected** — *behavioural*, and no longer
-   reachable in a test-mode build (see below).
+4. **The idle timeout ran while connected** — **fixed**. A connected client now
+   counts as activity; the timer restarts from the disconnect.
 5. **`decimate-25` sheds ~15% of its packets** — *confirmed, not root-caused*.
    The resampler is exonerated; the device's own queue overruns at 20 packets/s
    while `fast` sustains ~45. Found by running the last unrun configuration.
@@ -828,6 +849,10 @@ raised upstream on its own with its capture or failing test attached. Currently:
    line sat high and never latched, and the onboard channels showed
    complementary colours. Kept in the file because the two symptoms look nothing
    alike and because the diagnostic that should have caught it could not compile.
+7. **Calibration writes erased flash underneath the radio** — **fixed, not yet on
+   a board**. Writes now go through an MPSL timeslot.
+8. **One panic left the device dead until all power was removed** — **fixed**.
+   Safe mode only parks the board when a host could use it.
 
 Keep that file honest: it distinguishes confirmed from hypothesised, and says
 where a cause is not yet established rather than guessing.
@@ -893,19 +918,14 @@ thing upstream of it. The protocol-side view is in
 ### Decisions waiting on the maintainer
 
 These are behaviour changes with real tradeoffs, deliberately **not** made unasked.
-Both sleep entries below still apply to **production** builds; test mode no longer
+The sleep entry below still applies to **production** builds; test mode no longer
 sleeps on an idle timeout at all.
 
-- **The 4-minute idle timeout runs even while a client is connected** (the log
-  shows `Device idle for … (connected: true)`). Connect from an app, spend four
-  minutes in its UI, and the device disappears mid-session. Making an active BLE
-  connection count as activity is a one-line change; it costs battery life on a
-  device left connected. See audit §2.
 - **System OFF arms no GPIO wake source**, so reset, SWD, or a power cycle is
   required. Defensible on the shipped product, which has a physical switch, but
   bench testing without an SWD probe requires touching the board. See audit §2b.
-  Still reachable in test mode
-  through a client's `Shutdown` (ISSUES.md §1), just not through the idle timer.
+  Reachable only through the idle timeout on a production build: a client's
+  `Shutdown` now idles (ISSUES.md §1), and a connected client holds the timer off.
 - **An idle-connection disconnect** would answer "how do I stop one app hogging the
   device". BLE has no way for a second central to steal a link, and single-client
   is the right model here (measurement state, tare and RFD are global), so the only
@@ -916,9 +936,11 @@ sleeps on an idle timeout at all.
 
 ### Verified on hardware, and what could not be
 
-The XIAO nRF52840 port currently has compile-time and host-test coverage only.
-BLE, battery scaling, system-off behavior, both RGB LEDs, calibration flash,
-and each physical ADC path still require bench validation on an nRF52840 board.
+On the nRF52840, BLE, the protocol and the resample chain are verified in test
+mode (25 of 25 HIL tests at 80 Hz, see above), and both RGB LEDs are verified.
+Battery scaling, System OFF, calibration *writes* (only reads have been seen
+working), USB power switching, and each physical ADC path still need bench
+validation.
 
 The inherited application/protocol behavior was confirmed on a XIAO ESP32-C3 in test mode, including through the real
 [app.crimpdeq.com](https://app.crimpdeq.com/) client over Web Bluetooth: reported
@@ -962,7 +984,13 @@ and the onboard channels light the colour they are asked for.
 
 ### The bench work this branch now needs
 
-All of step 8 is host-verified only. In the order that unblocks the most:
+All of steps 8 and 9 are host-verified only. In the order that unblocks the most:
+
+0. **A calibration round trip, and the battery draw.** Connect, add two
+   calibration points, disconnect, power-cycle, and confirm `GetCalibration`
+   returns the new factor and the boot log has no `UNCALIBRATED`. Then, on
+   battery with USB unplugged, measure idle current with `usb-diag` in the build
+   and compare against the same build without it; they should match.
 
 1. **The battery arithmetic, against a known voltage.** No LiPo required and a
    bench supply is *better*: unplug USB, feed the BAT pads 4.20 / 3.70 / 3.20 V,
