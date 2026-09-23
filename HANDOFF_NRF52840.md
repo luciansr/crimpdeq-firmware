@@ -127,9 +127,11 @@ the pip wheel — DLL only, no headers — so every build died on nrfxlib's firs
 
 `tools/clang-freestanding/` supplies the handful of headers nrfxlib needs
 (`stdint.h`, `stddef.h`, `stdbool.h`, `stdarg.h`, `string.h`), correct for the
-ARM 32-bit EABI. `crates/firmware/.cargo/config.toml` points `CPATH` and
-`LIBCLANG_PATH` at them, so it is now a plain `cargo build` with no environment
-setup. There is no system clang on this machine and none is needed.
+ARM 32-bit EABI. `crates/firmware/.cargo/config.toml` points `CPATH` at them.
+`LIBCLANG_PATH` used to be set there too, to a vendored copy under `target/` that
+existed only on one Windows machine, which broke the build everywhere else. It
+is now left to the environment: a system libclang is found automatically on
+Linux and macOS, and on Windows set `LIBCLANG_PATH` in your shell.
 
 ## The dependency set, and three traps in it
 

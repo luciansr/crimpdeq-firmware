@@ -5,15 +5,20 @@ runner = "probe-rs run --chip nRF52840_xxAA --no-location --preverify --restore-
 # Defmt Logging
 DEFMT_LOG = "off" # Use "trace/debug/info/error/off,crimpdeq=debug" to enable defmt logging
 
-# Nordic's MPSL/SDC bindings (the `trouble-probe` feature) run bindgen, which
-# needs libclang *and* the freestanding C headers clang normally ships in its
-# resource directory. The vendored libclang here is the pip wheel: DLL only, no
-# headers, so `#include <stdint.h>` fails and the build dies before it starts.
+# Nordic's MPSL/SDC bindings run bindgen, which needs libclang *and* the
+# freestanding C headers clang normally ships in its resource directory.
 # `tools/clang-freestanding` supplies the handful of headers Nordic's nrfxlib
-# actually needs. This is the "toolchain friction" that got the TrouBLE
-# approach abandoned earlier in the port; it is bounded, and this is the fix.
-CPATH         = { value = "../../tools/clang-freestanding", relative = true }
-LIBCLANG_PATH = { value = "../../target/tools/libclang/clang/native", relative = true }
+# actually needs, so any libclang works, including one with no headers.
+#
+# libclang itself is found the normal way: on Linux and macOS from the system
+# install (`apt install libclang-dev`, Xcode's command-line tools, or
+# `brew install llvm`). Where it is not on the default search path, point
+# `LIBCLANG_PATH` at it in your shell rather than here — a machine-specific
+# path in this file breaks the build on every other machine and in CI:
+#
+#     export LIBCLANG_PATH=/usr/lib/llvm-18/lib                # Linux
+#     $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"       # Windows
+CPATH = { value = "../../tools/clang-freestanding", relative = true }
 
 # Progressor
 CALIBRATION_CURVE     = "FFFFFFFFFFFFFFFF00000000"
