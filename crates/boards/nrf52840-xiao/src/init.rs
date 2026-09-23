@@ -318,7 +318,7 @@ impl Board {
         // wants the radio peripherals before anything else claims them, and a
         // failure here is the one worth seeing first.
         usb_diag::set_stage(usb_diag::Stage::ControllerInit);
-        let (controller, mpsl) = init_controller(BleP {
+        let (controller, mpsl, flash_peripheral) = init_controller(BleP {
             rtc0: peripherals.RTC0,
             timer0: peripherals.TIMER0,
             temp: peripherals.TEMP,
@@ -338,8 +338,10 @@ impl Board {
             ppi_ch29: peripherals.PPI_CH29,
             ppi_ch30: peripherals.PPI_CH30,
             ppi_ch31: peripherals.PPI_CH31,
+            nvmc: peripherals.NVMC,
         });
         spawner.spawn(mpsl_task(mpsl).unwrap());
+        spawner.spawn(storage::storage_task(flash_peripheral).unwrap());
         usb_diag::set_stage(usb_diag::Stage::ControllerReady);
         #[cfg(feature = "status-led-onboard")]
         {
@@ -482,6 +484,8 @@ impl Board {
 
         // Only the page immediately below the factory bootloader is exposed to
         // calibration code; memory.x reserves it from the application image.
+        // Writes are staged and made durable by `storage_task` inside an MPSL
+        // timeslot, so they never stall the radio.
         let flash = storage::FlashStorage::new();
 
         // Bring up the bus a load cell is attached to. `pins` names the GPIOs;

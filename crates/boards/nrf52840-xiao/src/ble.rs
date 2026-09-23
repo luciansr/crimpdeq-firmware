@@ -17,7 +17,13 @@ use defmt::{debug, error, info, warn};
 use embassy_futures::select::{Either, select};
 use embassy_nrf::{Peri, bind_interrupts, peripherals, rng::Rng};
 use embassy_time::{Duration, Timer};
-use nrf_mpsl::{MultiprotocolServiceLayer, Peripherals as MpslPeripherals, raw as mpsl_raw};
+use nrf_mpsl::{
+    Flash,
+    MultiprotocolServiceLayer,
+    Peripherals as MpslPeripherals,
+    SessionMem,
+    raw as mpsl_raw,
+};
 use nrf_sdc::{Mem, Peripherals as SdcPeripherals, SoftdeviceController};
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
@@ -94,6 +100,9 @@ pub struct BleP<'d> {
     pub ppi_ch29: Peri<'d, peripherals::PPI_CH29>,
     pub ppi_ch30: Peri<'d, peripherals::PPI_CH30>,
     pub ppi_ch31: Peri<'d, peripherals::PPI_CH31>,
+    /// Owned by MPSL's timeslot flash, so calibration writes never stall the
+    /// radio. See `storage.rs`.
+    pub nvmc: Peri<'d, peripherals::NVMC>,
 }
 
 /// Resource pool for the TrouBLE host.
@@ -133,6 +142,7 @@ pub fn init_controller<'d>(
 ) -> (
     SoftdeviceController<'d>,
     &'static MultiprotocolServiceLayer<'d>,
+    Flash<'d>,
 ) {
     // The calibrated internal RC, **not** the board's 32.768 kHz crystal.
     //
@@ -152,15 +162,19 @@ pub fn init_controller<'d>(
         skip_wait_lfclk_started: false,
     };
 
+    // One timeslot session, for calibration flash writes (`nrf_mpsl::Flash`).
+    static SESSION_MEM: StaticCell<SessionMem<1>> = StaticCell::new();
     static MPSL: StaticCell<MultiprotocolServiceLayer> = StaticCell::new();
     let mpsl = MPSL.init(
-        MultiprotocolServiceLayer::new(
+        MultiprotocolServiceLayer::with_timeslots(
             MpslPeripherals::new(p.rtc0, p.timer0, p.temp, p.ppi_ch19, p.ppi_ch30, p.ppi_ch31),
             Irqs,
             lfclk,
+            SESSION_MEM.init(SessionMem::new()),
         )
         .expect("MPSL init"),
     );
+    let flash = Flash::take(mpsl, p.nvmc);
 
     static RNG: StaticCell<Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
     let rng = RNG.init(Rng::new(p.rng, Irqs));
@@ -184,7 +198,7 @@ pub fn init_controller<'d>(
         )
         .expect("SDC build");
 
-    (controller, mpsl)
+    (controller, mpsl, flash)
 }
 
 /// Advertising payload: flags plus the local name.
