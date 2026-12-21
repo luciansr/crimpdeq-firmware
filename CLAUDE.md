@@ -29,8 +29,13 @@ Use these for power, battery-life and wiring questions instead of asking again:
   overload warning beyond 5% over capacity, 2.4–3.3 V operation, 0–40 °C, and says
   to avoid impact or shock. The cell and board appear to be marked WH-C07; the box
   says WH-C100 series.
-- **Status, 2026-12-21: nothing is soldered yet**, so no ADC is fitted and the
-  wiring can still change. Update this line once the board is assembled.
+- **ADS1220 module:** purple breakout with REFP0, REFN0, AIN0–AIN3, CLK, AVDD, DVDD,
+  AGND and DGND each on their own pin. REFN0 is not tied to AGND (checked with a
+  meter), so the switched-bridge wiring in `docs/hardware/ads1220.md` is usable
+  without cutting anything.
+- **Status, 2026-12-21:** the ADS1220 module has its pins on and sits in a
+  breadboard. It is not known to be wired to the XIAO or the cell yet, and the
+  final board is not soldered. Update this line as that changes.
 
 ## Workspace layout
 
