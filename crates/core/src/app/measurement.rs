@@ -1639,9 +1639,9 @@ mod tests {
             let harness = Harness::new();
             let mut measurement = harness.measurement(RESTING);
             drive(&mut measurement, 5);
-            harness.state.with_mut(|state| {
-                state.measurement_status = MeasurementTaskStatus::GetCalibration
-            });
+            harness
+                .state
+                .with_mut(|state| state.measurement_status = MeasurementTaskStatus::GetCalibration);
             assert_eq!(drive(&mut measurement, 1), [Step::CalibrationReported]);
             assert_eq!(harness.sensor.events(), ["power_down"]);
         }
@@ -1673,7 +1673,9 @@ mod tests {
 
             harness.state.with_mut(|state| state.record_activity(1_000));
             drive(&mut measurement, 1);
-            harness.state.with_mut(|state| state.start_measurement(1_000));
+            harness
+                .state
+                .with_mut(|state| state.start_measurement(1_000));
             drive(&mut measurement, 2);
             let events = harness.sensor.events();
             assert_eq!(events.last(), Some(&"read"));

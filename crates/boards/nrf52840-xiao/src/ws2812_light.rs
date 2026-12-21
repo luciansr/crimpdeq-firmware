@@ -7,7 +7,10 @@
 //! pass while the firmware's path is broken, which is exactly how `ISSUES.md` §6
 //! survived as long as it did.
 
-use crimpdeq_core::{platform::RgbTarget, status::Rgb};
+use crimpdeq_core::{
+    platform::RgbTarget,
+    status::{FRAMES_PER_SECOND, Glow, Rgb},
+};
 use defmt::warn;
 use embassy_nrf::{
     Peri,
@@ -20,7 +23,7 @@ use embassy_time::Timer;
 use crate::ws2812::{self, FRAME_LEN, RESET_WORD};
 
 /// How often this light wants a frame.
-pub const REFRESH_HZ: u32 = 30;
+pub const REFRESH_HZ: u32 = FRAMES_PER_SECOND;
 
 /// Overall brightness cap for the external LED, out of 255.
 ///
@@ -67,7 +70,9 @@ impl<'d> Ws2812Light<'d> {
 }
 
 impl RgbTarget for Ws2812Light<'_> {
-    async fn show(&mut self, colour: Rgb) {
+    /// One cap for flashes and steady colours alike: it limits this part's
+    /// current, which a short flash does not excuse.
+    async fn show(&mut self, colour: Rgb, _glow: Glow) {
         self.transmit(colour.scaled(BRIGHTNESS)).await;
     }
 

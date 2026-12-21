@@ -121,8 +121,39 @@ pub const DEFAULT_BRIGHTNESS: u8 = 24;
 /// for one reading a real load cell.
 pub const TEST_MODE_COLOR: Rgb = Rgb::new(255, 0, 255);
 
+/// Frames per second the animations below are timed against.
+///
+/// Phases are counted in frames, so a light refreshed at any other rate runs
+/// every animation at the wrong speed.
+pub const FRAMES_PER_SECOND: u32 = 30;
+
+/// How often a resting status flashes: once a second.
+pub const FLASH_PERIOD_FRAMES: u16 = FRAMES_PER_SECOND as u16;
+
+/// How long each of those flashes lasts: 100 ms.
+///
+/// Being dark for the other nine tenths is the whole power saving, so this and
+/// the period matter far more to the battery than the flash's brightness does.
+pub const FLASH_ON_FRAMES: u16 = 3;
+
 /// Number of animation phase steps in one cycle.
-pub const PHASE_STEPS: u16 = 256;
+///
+/// A whole number of flash periods, or the rhythm would stumble at the wrap.
+pub const PHASE_STEPS: u16 = 240;
+
+const _: () = assert!(PHASE_STEPS.is_multiple_of(FLASH_PERIOD_FRAMES));
+
+/// How hard a light should drive the colour it is given.
+///
+/// The colour says what to show; this says whether it is on briefly or for
+/// good, which is what decides how much brightness the battery can afford.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glow {
+    /// Lit for a moment and dark in between. Can be as bright as the part allows.
+    Flash,
+    /// Lit continuously, so its brightness is a standing cost.
+    Steady,
+}
 
 impl DeviceStatus {
     /// What the indicator should show for a device in this condition.
@@ -159,6 +190,20 @@ impl DeviceStatus {
         })
     }
 
+    /// Whether this status blinks or stays lit.
+    ///
+    /// Only a run stays lit: its colour is the reading, and someone is watching.
+    pub const fn glow(&self) -> Glow {
+        match self {
+            DeviceStatus::Measuring { .. } => Glow::Steady,
+            DeviceStatus::Booting
+            | DeviceStatus::Advertising
+            | DeviceStatus::Connected
+            | DeviceStatus::LowBattery
+            | DeviceStatus::Fault => Glow::Flash,
+        }
+    }
+
     /// The colour to display at animation `phase` (0..[`PHASE_STEPS`]).
     ///
     /// `phase` is supplied by the caller's refresh loop rather than read from a
@@ -174,13 +219,10 @@ impl DeviceStatus {
                     Rgb::OFF
                 }
             }
-            // Slow blue breathing while waiting for a central.
-            DeviceStatus::Advertising => {
-                let level = triangle(phase);
-                Rgb::new(0, 0, 255).scaled(level)
-            }
-            // Steady green once connected but idle.
-            DeviceStatus::Connected => Rgb::new(0, 255, 0),
+            // A short blue flash while waiting for a central.
+            DeviceStatus::Advertising => flash(phase, Rgb::new(0, 0, 255)),
+            // The same flash in green once connected but idle.
+            DeviceStatus::Connected => flash(phase, Rgb::new(0, 255, 0)),
             // Load-mapped colour: green at rest through yellow to red at full
             // scale, with brightness rising alongside so a sine visibly pulses
             // even before the hue has shifted much.
@@ -205,13 +247,12 @@ impl DeviceStatus {
     }
 }
 
-/// A 0→255→0 triangle across one phase cycle, for breathing animations.
-fn triangle(phase: u16) -> u8 {
-    let half = PHASE_STEPS / 2;
-    if phase < half {
-        (phase * 255 / half) as u8
+/// `colour` for the first moment of every flash period, dark for the rest.
+fn flash(phase: u16, colour: Rgb) -> Rgb {
+    if phase % FLASH_PERIOD_FRAMES < FLASH_ON_FRAMES {
+        colour
     } else {
-        ((PHASE_STEPS - phase - 1) * 255 / half) as u8
+        Rgb::OFF
     }
 }
 
@@ -532,18 +573,36 @@ mod tests {
         assert_eq!(load_color(f32::NAN), Rgb::new(255, 0, 0));
     }
 
+    /// The two states a device spends its life in must be dark nearly all the
+    /// time: 100 ms lit in every second.
     #[test]
-    fn advertising_breathes_rather_than_sitting_still() {
-        let levels: Vec<u16> = (0..PHASE_STEPS)
-            .map(|phase| DeviceStatus::Advertising.color(phase).channel_sum())
-            .collect();
-        let minimum = levels.iter().copied().min().unwrap();
-        let maximum = levels.iter().copied().max().unwrap();
-        assert!(maximum > minimum, "advertising should animate");
-        // Blue only.
-        for phase in 0..PHASE_STEPS {
-            let colour = DeviceStatus::Advertising.color(phase);
-            assert_eq!((colour.r, colour.g), (0, 0));
+    fn waiting_states_flash_for_a_tenth_of_every_second() {
+        for (state, lit) in [
+            (DeviceStatus::Advertising, Rgb::new(0, 0, 255)),
+            (DeviceStatus::Connected, Rgb::new(0, 255, 0)),
+        ] {
+            let colours: Vec<Rgb> = (0..PHASE_STEPS).map(|phase| state.color(phase)).collect();
+            for second in colours.chunks(FRAMES_PER_SECOND as usize) {
+                assert_eq!(second.len(), 30);
+                assert!(second[..3].iter().all(|colour| *colour == lit), "{state:?}");
+                assert!(second[3..].iter().all(|colour| *colour == Rgb::OFF));
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_run_stays_lit() {
+        // A state that is lit in every frame must not claim the flash budget.
+        for state in [
+            DeviceStatus::Booting,
+            DeviceStatus::Advertising,
+            DeviceStatus::Connected,
+            DeviceStatus::Measuring { load_kg: 0.0 },
+            DeviceStatus::LowBattery,
+            DeviceStatus::Fault,
+        ] {
+            let always_lit = (0..PHASE_STEPS).all(|phase| state.color(phase) != Rgb::OFF);
+            assert_eq!(always_lit, state.glow() == Glow::Steady, "{state:?}");
         }
     }
 
@@ -559,14 +618,6 @@ mod tests {
                 .count();
             assert!(off_count > 0, "{state:?} never blinks off");
             assert!(off_count < PHASE_STEPS as usize, "{state:?} is never lit");
-        }
-    }
-
-    #[test]
-    fn connected_is_steady() {
-        let first = DeviceStatus::Connected.color(0);
-        for phase in 1..PHASE_STEPS {
-            assert_eq!(DeviceStatus::Connected.color(phase), first);
         }
     }
 

@@ -12,7 +12,7 @@ use crate::status::DeviceStatus;
 ///
 /// `refresh_hz` is the indicator's own preferred update rate rather than a
 /// constant the caller picks, because it is a property of the hardware: a
-/// breathing animation needs frames often enough not to step, and a WS2812 frame
+/// flashing animation needs frames often enough not to step, and a WS2812 frame
 /// costs a DMA transfer. The board knows both numbers; the application does not.
 #[allow(async_fn_in_trait)]
 pub trait Indicator {

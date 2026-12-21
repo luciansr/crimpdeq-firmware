@@ -21,7 +21,7 @@
 //! its own settings; nothing above it can spend another light's budget.
 
 use super::Indicator;
-use crate::status::{DeviceStatus, PHASE_STEPS, Rgb, TEST_MODE_COLOR};
+use crate::status::{DeviceStatus, Glow, PHASE_STEPS, Rgb, TEST_MODE_COLOR};
 
 /// One RGB light.
 ///
@@ -31,15 +31,18 @@ use crate::status::{DeviceStatus, PHASE_STEPS, Rgb, TEST_MODE_COLOR};
 #[allow(async_fn_in_trait)]
 pub trait RgbTarget {
     /// Display a colour. Called once per refresh.
-    async fn show(&mut self, colour: Rgb);
+    ///
+    /// `glow` says whether the colour is part of a brief flash or stays lit, so
+    /// a light can afford to be bright for one and frugal for the other.
+    async fn show(&mut self, colour: Rgb, glow: Glow);
 
     /// Blank this light and leave it blanked.
     async fn off(&mut self);
 
     /// How often this light wants a frame, in hertz.
     ///
-    /// A property of the part: a breathing animation needs frames often enough
-    /// not to step, and a one-wire frame costs a DMA transfer.
+    /// Should be [`FRAMES_PER_SECOND`](crate::status::FRAMES_PER_SECOND), which
+    /// the animations are timed against.
     fn refresh_hz(&self) -> u32;
 }
 
@@ -64,9 +67,9 @@ impl<A: RgbTarget, B: RgbTarget> Fanout<A, B> {
 }
 
 impl<A: RgbTarget, B: RgbTarget> RgbTarget for Fanout<A, B> {
-    async fn show(&mut self, colour: Rgb) {
-        self.first.show(colour).await;
-        self.second.show(colour).await;
+    async fn show(&mut self, colour: Rgb, glow: Glow) {
+        self.first.show(colour, glow).await;
+        self.second.show(colour, glow).await;
     }
 
     async fn off(&mut self) {
@@ -127,7 +130,7 @@ impl<L: RgbTarget> Indicator for Lights<L> {
     async fn show(&mut self, status: DeviceStatus) {
         let colour = self.colour_for(status);
         self.phase = self.phase.wrapping_add(1) % PHASE_STEPS;
-        self.light.show(colour).await;
+        self.light.show(colour, status.glow()).await;
     }
 
     async fn off(&mut self) {
@@ -147,6 +150,7 @@ mod tests {
     #[derive(Default)]
     struct SpyLight {
         shown: Vec<Rgb>,
+        glows: Vec<Glow>,
         blanked: usize,
         refresh_hz: u32,
     }
@@ -161,8 +165,9 @@ mod tests {
     }
 
     impl RgbTarget for SpyLight {
-        async fn show(&mut self, colour: Rgb) {
+        async fn show(&mut self, colour: Rgb, glow: Glow) {
             self.shown.push(colour);
+            self.glows.push(glow);
         }
 
         async fn off(&mut self) {
@@ -182,7 +187,7 @@ mod tests {
     }
 
     impl RgbTarget for DimmingLight {
-        async fn show(&mut self, colour: Rgb) {
+        async fn show(&mut self, colour: Rgb, _glow: Glow) {
             self.shown.push(colour.scaled(self.brightness));
         }
 
@@ -197,7 +202,7 @@ mod tests {
     fn every_light_gets_the_same_logical_colour() {
         pollster::block_on(async {
             let mut fanout = Fanout::new(SpyLight::at(30), SpyLight::at(30));
-            fanout.show(Rgb::new(10, 20, 30)).await;
+            fanout.show(Rgb::new(10, 20, 30), Glow::Steady).await;
             assert_eq!(fanout.first.shown, [Rgb::new(10, 20, 30)]);
             assert_eq!(fanout.second.shown, [Rgb::new(10, 20, 30)]);
         });
@@ -215,7 +220,7 @@ mod tests {
                 shown: Vec::new(),
             };
             let mut fanout = Fanout::new(dim, SpyLight::at(30));
-            fanout.show(Rgb::new(255, 255, 255)).await;
+            fanout.show(Rgb::new(255, 255, 255), Glow::Flash).await;
 
             assert_eq!(fanout.first.shown, [Rgb::new(24, 24, 24)], "capped light");
             assert_eq!(
@@ -283,7 +288,19 @@ mod tests {
         });
     }
 
-    /// The animation has to advance, or a breathing state sits at one colour.
+    /// The light cannot tell a flash from a run by its colour, so it has to be
+    /// told; getting this backwards costs either visibility or battery.
+    #[test]
+    fn a_light_is_told_whether_the_status_flashes_or_stays_lit() {
+        pollster::block_on(async {
+            let mut lights = Lights::new(SpyLight::at(30), false);
+            lights.show(DeviceStatus::Connected).await;
+            lights.show(DeviceStatus::Measuring { load_kg: 5.0 }).await;
+            assert_eq!(lights.light.glows, [Glow::Flash, Glow::Steady]);
+        });
+    }
+
+    /// The animation has to advance, or a flashing state sits at one colour.
     #[test]
     fn the_phase_advances_and_wraps_without_panicking() {
         pollster::block_on(async {
@@ -298,7 +315,7 @@ mod tests {
                 seen.dedup();
                 seen.len()
             };
-            assert!(distinct > 1, "breathing must actually change colour");
+            assert!(distinct > 1, "a flash must actually go dark");
         });
     }
 }
