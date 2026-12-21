@@ -193,12 +193,21 @@ impl<const N: usize> Pipeline<N> {
 /// keeps it at the acquisition rate with no timer of its own.
 pub const IDLE_POLL_MS: u32 = 10;
 
+/// How long the loop idles between passes while the sensor is resting.
+///
+/// Slower than [`IDLE_POLL_MS`] because nothing is running that could need
+/// attention sooner. It is also the most latency a rest adds before a command is
+/// noticed, on top of the sensor's own wake-up.
+pub const REST_POLL_MS: u32 = 50;
+
 /// How long the loop waits while the device is shutting down.
 const SLEEP_POLL_MS: u32 = 20;
 /// How long the loop waits once the device is ready to power off.
 const SLEEP_READY_POLL_MS: u32 = 50;
 
-/// Whether this build tares the cell at boot.
+/// How this build treats the sensor outside a run.
+///
+/// # `tare_at_boot`
 ///
 /// A real cell boots unloaded, so taring against whatever it reads is correct.
 /// A mock boots mid-waveform: its `tare()` averages the live signal, so the
@@ -207,18 +216,36 @@ const SLEEP_READY_POLL_MS: u32 = 50;
 /// mean plots half its cycle negative — which is what an app showed. Skipping it
 /// makes reported kilograms equal generated kilograms, which is the point of a
 /// mock; an explicit tare from a client is untouched either way.
+///
+/// # `rest_sensor_after_ms`
+///
+/// A bridge draws milliamps for as long as it is excited, which on a battery is
+/// more than everything else on the board together, and most of a session is
+/// spent connected but not measuring. Resting powers the sensor down after a
+/// quiet spell and brings it back for the next command that reads it.
+///
+/// Off unless a build asks for it, because it leans on
+/// [`power_up`](crate::sensor::LoadCell::power_up) handing back a sensor whose
+/// next reading is good, which is a property of the driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// Zero the cell once, before the first run.
     pub tare_at_boot: bool,
+    /// Power the sensor down after this long with nothing to read, in
+    /// milliseconds. `None` leaves it running.
+    pub rest_sensor_after_ms: Option<u32>,
 }
 
 impl Policy {
     /// What a board with a real load cell does.
-    pub const PRODUCTION: Policy = Policy { tare_at_boot: true };
+    pub const PRODUCTION: Policy = Policy {
+        tare_at_boot: true,
+        rest_sensor_after_ms: None,
+    };
     /// What a board with a mocked load cell does.
     pub const BENCH: Policy = Policy {
         tare_at_boot: false,
+        rest_sensor_after_ms: None,
     };
 }
 
@@ -235,9 +262,9 @@ pub enum Failure {
     Tare,
     /// One conversion could not be read. The loop retries.
     Read,
-    /// The sensor could not be powered down before sleep.
+    /// The sensor could not be powered down, before sleep or to rest.
     PowerDown,
-    /// The sensor could not be woken after a sleep request was cancelled.
+    /// The sensor could not be woken, after a cancelled sleep or a rest.
     PowerUp,
     /// Collecting a calibration point failed.
     CalibrationSample,
@@ -282,6 +309,10 @@ pub enum Step {
     CalibrationReported,
     /// The default calibration factor was restored.
     CalibrationReset,
+    /// The sensor was powered down for want of anything to read.
+    Rested,
+    /// A resting sensor was powered back up for a command that reads it.
+    Woke,
     /// The sensor was powered down and the device is ready to sleep.
     PoweredDown,
     /// Waiting for the device to finish going to sleep.
@@ -304,6 +335,10 @@ pub struct Measurement<L, S, K, D, const N: usize> {
     last_epoch: u32,
     last_rfd_epoch: u32,
     sensor_powered_down: bool,
+    /// Powered down by the rest policy, rather than on the way to sleep.
+    resting: bool,
+    /// How long nothing has needed the sensor, in milliseconds of idle polls.
+    quiet_ms: u32,
     tared_at_boot: bool,
 }
 
@@ -330,6 +365,8 @@ impl<L: Sensor, S: StateCell, K: PacketSink, D: DelayNs, const N: usize>
             last_epoch: 0,
             last_rfd_epoch: 0,
             sensor_powered_down: false,
+            resting: false,
+            quiet_ms: 0,
             tared_at_boot: false,
         }
     }
@@ -409,6 +446,8 @@ impl<L: Sensor, S: StateCell, K: PacketSink, D: DelayNs, const N: usize>
 
         if self.sensor_powered_down && sleep_state == SleepState::Awake {
             self.sensor_powered_down = false;
+            self.resting = false;
+            self.quiet_ms = 0;
             if self.sensor.power_up().await.is_err() {
                 return Step::Failed(Failure::PowerUp);
             }
@@ -429,6 +468,26 @@ impl<L: Sensor, S: StateCell, K: PacketSink, D: DelayNs, const N: usize>
             return Step::StartedRun(dropped);
         }
 
+        // The two calibration queries are absent because they answer from flash.
+        let reads_sensor = matches!(
+            status,
+            MeasurementTaskStatus::Enabled
+                | MeasurementTaskStatus::Tare
+                | MeasurementTaskStatus::Calibration(_)
+        );
+        if reads_sensor {
+            self.quiet_ms = 0;
+            if self.resting {
+                // Cleared even on failure: the command then runs, fails in its
+                // own way, and clears its status, rather than retrying forever.
+                self.resting = false;
+                return match self.sensor.power_up().await {
+                    Ok(()) => Step::Woke,
+                    Err(_) => Step::Failed(Failure::PowerUp),
+                };
+            }
+        }
+
         let outcome = match status {
             MeasurementTaskStatus::Disabled => self.flush_partial(),
             MeasurementTaskStatus::Enabled => return self.acquire(rfd_mode).await,
@@ -440,8 +499,35 @@ impl<L: Sensor, S: StateCell, K: PacketSink, D: DelayNs, const N: usize>
 
         // Only the acquisition path is paced by the converter, and it returned
         // above. Everything else would spin without this.
+        if self.resting {
+            self.delay.delay_ms(REST_POLL_MS).await;
+            return outcome;
+        }
         self.delay.delay_ms(IDLE_POLL_MS).await;
+        if status == MeasurementTaskStatus::Disabled && self.quiet_long_enough() {
+            return self.rest().await;
+        }
         outcome
+    }
+
+    /// Count one idle poll, and say whether the sensor has earned a rest.
+    fn quiet_long_enough(&mut self) -> bool {
+        self.quiet_ms = self.quiet_ms.saturating_add(IDLE_POLL_MS);
+        self.policy
+            .rest_sensor_after_ms
+            .is_some_and(|after_ms| self.quiet_ms >= after_ms)
+    }
+
+    /// Power the sensor down until something needs a reading.
+    async fn rest(&mut self) -> Step {
+        // Restarted either way, so a failure is retried after another full quiet
+        // spell instead of on every pass.
+        self.quiet_ms = 0;
+        if self.sensor.power_down().await.is_err() {
+            return Step::Failed(Failure::PowerDown);
+        }
+        self.resting = true;
+        Step::Rested
     }
 
     /// Take one conversion and report whatever it completes.
@@ -1477,6 +1563,121 @@ mod tests {
             harness.state.with_mut(|state| state.record_activity(1_000));
             drive(&mut measurement, 1);
             assert!(harness.sensor.events().contains(&"power_up"));
+        }
+
+        /// Rests after three idle polls.
+        const RESTING: Policy = Policy {
+            tare_at_boot: false,
+            rest_sensor_after_ms: Some(3 * IDLE_POLL_MS),
+        };
+
+        #[test]
+        fn a_quiet_sensor_is_rested_once_and_then_polled_slowly() {
+            let harness = Harness::new();
+            let mut measurement = harness.measurement(RESTING);
+
+            let steps = drive(&mut measurement, 6);
+            assert_eq!(steps[..3], [Step::Idle, Step::Idle, Step::Rested]);
+            assert!(steps[3..].iter().all(|step| *step == Step::Idle));
+            assert_eq!(harness.sensor.events(), ["power_down"]);
+            assert_eq!(
+                harness.delay.waits_ms(),
+                [
+                    IDLE_POLL_MS,
+                    IDLE_POLL_MS,
+                    IDLE_POLL_MS,
+                    REST_POLL_MS,
+                    REST_POLL_MS,
+                    REST_POLL_MS
+                ]
+            );
+        }
+
+        #[test]
+        fn a_sensor_never_rests_unless_the_build_asks_for_it() {
+            let harness = Harness::new();
+            let mut measurement = harness.measurement(Policy::PRODUCTION);
+            drive(&mut measurement, 10_000);
+            assert!(!harness.sensor.events().contains(&"power_down"));
+        }
+
+        #[test]
+        fn a_run_wakes_a_resting_sensor_before_reading_it() {
+            let harness = Harness::new();
+            let mut measurement = harness.measurement(RESTING);
+            drive(&mut measurement, 5);
+
+            harness.state.with_mut(|state| state.start_measurement(0));
+            let steps = drive(&mut measurement, 3);
+            assert_eq!(steps[..2], [Step::StartedRun(0), Step::Woke]);
+            assert!(matches!(steps[2], Step::Reported { .. }), "{steps:?}");
+            assert_eq!(
+                harness.sensor.events(),
+                ["power_down", "start_run", "power_up", "read"]
+            );
+        }
+
+        #[test]
+        fn a_tare_and_a_calibration_point_also_wake_a_resting_sensor() {
+            for (command, reading) in [
+                (MeasurementTaskStatus::Tare, "tare"),
+                (MeasurementTaskStatus::Calibration(10.0), "calibrate"),
+            ] {
+                let harness = Harness::new();
+                let mut measurement = harness.measurement(RESTING);
+                drive(&mut measurement, 5);
+                harness
+                    .state
+                    .with_mut(|state| state.measurement_status = command);
+                drive(&mut measurement, 2);
+                assert_eq!(harness.sensor.events(), ["power_down", "power_up", reading]);
+            }
+        }
+
+        #[test]
+        fn reading_the_calibration_back_leaves_the_sensor_resting() {
+            let harness = Harness::new();
+            let mut measurement = harness.measurement(RESTING);
+            drive(&mut measurement, 5);
+            harness.state.with_mut(|state| {
+                state.measurement_status = MeasurementTaskStatus::GetCalibration
+            });
+            assert_eq!(drive(&mut measurement, 1), [Step::CalibrationReported]);
+            assert_eq!(harness.sensor.events(), ["power_down"]);
+        }
+
+        #[test]
+        fn a_run_restarts_the_quiet_spell() {
+            // Otherwise a sensor could rest the moment a run ended, in the gap
+            // between two pulls.
+            let harness = Harness::new();
+            let mut measurement = harness.measurement(RESTING);
+            drive(&mut measurement, 2);
+            harness.state.with_mut(|state| state.start_measurement(0));
+            drive(&mut measurement, 2);
+            harness.state.with_mut(|state| state.stop_measurement(0));
+            drive(&mut measurement, 2);
+            assert!(!harness.sensor.events().contains(&"power_down"));
+            assert_eq!(drive(&mut measurement, 1), [Step::Rested]);
+        }
+
+        #[test]
+        fn a_resting_sensor_still_reaches_sleep_and_comes_back_from_it() {
+            let harness = Harness::new();
+            let mut measurement = harness.measurement(RESTING);
+            drive(&mut measurement, 5);
+            harness
+                .state
+                .with_mut(|state| state.request_sleep(SleepReason::IdleTimeout));
+            assert_eq!(drive(&mut measurement, 1), [Step::PoweredDown]);
+
+            harness.state.with_mut(|state| state.record_activity(1_000));
+            drive(&mut measurement, 1);
+            harness.state.with_mut(|state| state.start_measurement(1_000));
+            drive(&mut measurement, 2);
+            let events = harness.sensor.events();
+            assert_eq!(events.last(), Some(&"read"));
+            assert_eq!(events.iter().filter(|e| **e == "power_up").count(), 1);
         }
 
         #[test]

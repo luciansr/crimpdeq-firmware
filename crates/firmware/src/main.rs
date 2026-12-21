@@ -132,14 +132,18 @@ const SLEEP_POLICY: app::sleep::Policy = if cfg!(feature = "test-mode") {
 /// `ISSUES.md` §1.
 const ON_SHUTDOWN: OnShutdown = OnShutdown::GoIdle;
 
-/// Whether this build zeroes the cell at boot.
+/// Whether this build zeroes the cell at boot, and whether it rests the sensor.
 ///
 /// A real cell boots unloaded; a mock boots mid-waveform, so taring adopts the
-/// generator's own output as zero and shifts every reported load.
+/// generator's own output as zero and shifts every reported load. Resting is a
+/// property of the converter, so [`sensor::REST_AFTER_MS`] decides it.
 const MEASUREMENT_POLICY: app::measurement::Policy = if cfg!(feature = "test-mode") {
     app::measurement::Policy::BENCH
 } else {
-    app::measurement::Policy::PRODUCTION
+    app::measurement::Policy {
+        rest_sensor_after_ms: sensor::REST_AFTER_MS,
+        ..app::measurement::Policy::PRODUCTION
+    }
 };
 
 // ---------------------------------------------------------------------------

@@ -39,6 +39,18 @@ pub const SENSOR_NAME: &str = "NAU7802";
 #[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
 pub const SENSOR_NAME: &str = "ADS1220";
 
+/// How long this converter runs with nothing to read before it is powered down.
+///
+/// Only the ADS1220, for now. Resting needs a driver whose first reading after
+/// `power_up` is good, and the other two are not there: an HX711 comes back at
+/// gain 128 whatever it was using before, so its first conversion would be
+/// scaled wrong, and the NAU7802 is not given time for its analog supply to
+/// settle. Thirty seconds is long enough not to interrupt a set.
+#[cfg(all(feature = "sensor-ads1220", not(feature = "test-mode")))]
+pub const REST_AFTER_MS: Option<u32> = Some(30_000);
+#[cfg(any(not(feature = "sensor-ads1220"), feature = "test-mode"))]
+pub const REST_AFTER_MS: Option<u32> = None;
+
 // ---------------------------------------------------------------------------
 // HX711 — bit-banged over two GPIOs.
 // ---------------------------------------------------------------------------
