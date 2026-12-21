@@ -20,6 +20,15 @@ const CMD_WREG_ALL: u8 = 0x40 | (4 - 1);
 
 /// Register 2, ratiometric: external reference on REFP0/REFN0 (VREF = 0b01).
 const REG2_RATIOMETRIC: u8 = 0b01 << 6;
+/// Register 2, `PSW`: let the converter switch the bridge's low side.
+///
+/// With this set, the switch between AIN3/REFN1 and AVSS closes on `START` and
+/// opens on `POWERDOWN`. A bridge whose E- returns through AIN3/REFN1 is then
+/// powered only while the converter runs; one tied straight to ground draws
+/// milliamps for as long as the 3V3 rail is up, System OFF included. On a board
+/// wired that second way the bit switches a pin with nothing on it, so one image
+/// serves both.
+const REG2_BRIDGE_SWITCH: u8 = 1 << 3;
 /// Register 3: default (no IDAC, DRDY on the dedicated pin).
 const REG3_DEFAULT: u8 = 0x00;
 
@@ -89,6 +98,12 @@ pub const DEFAULT_CALIBRATION_FACTOR: f32 = 0.08;
 const TARING_SAMPLES: usize = 16;
 const CALIBRATION_SAMPLES: usize = 100;
 const RESET_DELAY_US: u32 = 500;
+/// How long the bridge is given to settle after its supply is switched on.
+///
+/// Generous against the electrical time constants (a 1 kOhm / 100 nF input
+/// filter settles in about a millisecond). It does not cover the cell warming
+/// up, which is slower and shows as a small drift instead.
+const BRIDGE_SETTLE_US: u32 = 10_000;
 /// Readiness waits before a conversion is declared lost.
 ///
 /// With the portable polling implementation this is 4000 x 50 us = 200 ms; with
@@ -293,13 +308,23 @@ where
                 CMD_WREG_ALL,
                 reg0_byte(config.gain),
                 reg1_byte(config.rate),
-                REG2_RATIOMETRIC,
+                REG2_RATIOMETRIC | REG2_BRIDGE_SWITCH,
                 REG3_DEFAULT,
             ])
             .await
             .map_err(Ads1220Error::Spi)?;
 
-        // Begin continuous conversions.
+        self.start_conversions().await
+    }
+
+    /// Power the bridge and begin continuous conversions on a settled signal.
+    ///
+    /// `START` twice, on purpose. The first closes the bridge switch, and also
+    /// starts converting while the bridge is still coming up; the second resets
+    /// the digital filter, so no conversion that saw the transient is ever read.
+    async fn start_conversions(&mut self) -> Result<(), Ads1220Error<SpiE, PinE>> {
+        self.command(CMD_START).await?;
+        self.delay.delay_us(BRIDGE_SETTLE_US).await;
         self.command(CMD_START).await
     }
 
@@ -385,8 +410,8 @@ where
     }
 
     async fn power_up(&mut self) -> Result<(), Self::Error> {
-        // Resume continuous conversions.
-        self.command(CMD_START).await
+        // `POWERDOWN` keeps the registers, so there is nothing to rewrite.
+        self.start_conversions().await
     }
 
     async fn power_down(&mut self) -> Result<(), Self::Error> {
@@ -438,6 +463,36 @@ mod tests {
         assert_eq!(reg1_byte(SampleRate::Sps350Turbo), 0x74);
         // External reference REFP0/REFN0 -> ratiometric.
         assert_eq!(REG2_RATIOMETRIC, 0x40);
+        // PSW is bit 3; bits 2:0 (IDAC) and 5:4 (50/60 Hz) stay clear.
+        assert_eq!(REG2_RATIOMETRIC | REG2_BRIDGE_SWITCH, 0x48);
+    }
+
+    /// The bridge switch has to be configured before the first `START`, because
+    /// `START` is what closes it.
+    #[test]
+    fn init_enables_the_bridge_switch_and_restarts_on_a_settled_bridge() {
+        let write = |bytes: Vec<u8>| {
+            [
+                SpiTransaction::transaction_start(),
+                SpiTransaction::write_vec(bytes),
+                SpiTransaction::transaction_end(),
+            ]
+        };
+        let expected: Vec<_> = [
+            write(vec![CMD_RESET]),
+            write(vec![CMD_WREG_ALL, 0x0E, 0x74, 0x48, 0x00]),
+            write(vec![CMD_START]),
+            write(vec![CMD_START]),
+        ]
+        .concat();
+        let mut dev = device(SpiMock::new(&expected), PinMock::new(&[]));
+        pollster::block_on(dev.init(Config {
+            gain: Gain::X128,
+            rate: SampleRate::Sps350Turbo,
+        }))
+        .unwrap();
+        dev.spi.done();
+        dev.ready.pin_mut().done();
     }
 
     /// Register 1 is `DR[2:0] << 5 | MODE[1:0] << 3 | CM << 2 | TS << 1 | BCS`
@@ -553,6 +608,9 @@ mod tests {
         let spi = SpiMock::new(&[
             SpiTransaction::transaction_start(),
             SpiTransaction::write_vec(vec![CMD_POWERDOWN]),
+            SpiTransaction::transaction_end(),
+            SpiTransaction::transaction_start(),
+            SpiTransaction::write_vec(vec![CMD_START]),
             SpiTransaction::transaction_end(),
             SpiTransaction::transaction_start(),
             SpiTransaction::write_vec(vec![CMD_START]),
