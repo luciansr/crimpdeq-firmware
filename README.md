@@ -37,7 +37,7 @@ This branch targets the [Seeed Studio XIAO nRF52840](https://wiki.seeedstudio.co
 | --- | --- |
 | Controller | Seeed Studio XIAO nRF52840 |
 | Load-cell ADC | ADS1220 (see the [wiring guide](docs/hardware/ads1220.md)) |
-| Load cell | From a WeiHeng WH-C100 crane scale, 150 kg |
+| Load cell | From a WeiHeng WH-C100 crane scale, 150 kg, 975 Ω bridge |
 | Battery | Single-cell LiPo, 400 mAh |
 
 The board is not soldered yet, so no ADC is fitted. The default firmware image is for the HX711; this build needs the `sensor-ads1220` feature, as shown in the wiring guide.
