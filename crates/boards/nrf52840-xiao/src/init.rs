@@ -172,6 +172,11 @@ fn nrf_config() -> NrfConfig {
     let mut config = NrfConfig::default();
     config.gpiote_interrupt_priority = Priority::P2;
     config.time_interrupt_priority = Priority::P2;
+    // The DC/DC converter instead of the LDO embassy defaults to, for the
+    // VDD -> core stage. It cuts radio and CPU current substantially at 3.3 V.
+    // It needs an external inductor; Zephyr's board definition for this module
+    // enables the same stage. REG0 is left alone: it is the high-voltage stage.
+    config.dcdc.reg1 = true;
     config
 }
 
