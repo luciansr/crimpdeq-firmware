@@ -4,12 +4,23 @@ Two indicators, **one cargo feature each**, because each is its own peripheral, 
 
 | Indicator | Feature | Connection | Peripheral | Brightness |
 | --- | --- | --- | --- | --- |
-| XIAO built-in RGB LED | `status-led-onboard` | red P0.26, green P0.30, blue P0.06 | PWM1, three channels | 160/255 |
+| XIAO built-in RGB LED | `status-led-onboard` | red P0.26, green P0.30, blue P0.06 | PWM1, three channels | 255/255 flashing, 64/255 steady |
 | External WS2812-family RGB LED | `status-led-external` | data to XIAO D6 / P1.11; power to 3V3 and GND | PWM0 + EasyDMA, 800 kHz | 24/255 |
 
 `status-led` enables both, and is the historical name. Enabling neither is also valid: `crimpdeq_core::status` is unconditional, so the application uses `platform::NoIndicator` rather than a `#[cfg]` at every call site.
 
 The external LED uses GRB wire order. The built-in LED channels are active-low. Both display the same boot, advertising, connection, measurement, battery, fault, and test-mode colours.
+
+## What it shows
+
+| State | Light |
+| --- | --- |
+| Waiting for a connection | blue, 100 ms flash every second |
+| Connected, not measuring | green, 100 ms flash every second |
+| Measuring | stays lit, green → yellow → red with load |
+| Low battery | amber, double blink |
+
+Waiting states flash because the light would otherwise be one of the larger draws on the battery. Being dark nine tenths of the time is the saving, so the built-in LED flashes at full brightness, and its PWM is switched off in between. The timing is `FLASH_PERIOD_FRAMES` and `FLASH_ON_FRAMES` in `crates/core/src/status.rs`; the brightness is `FLASH_BRIGHTNESS` and `STEADY_BRIGHTNESS` in `onboard_light.rs`.
 
 ## Which to build
 

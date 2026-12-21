@@ -542,8 +542,8 @@ own brightness. `status-led-external` drives the WS2812-family LED on D6/P1.11
 through PWM0/EasyDMA at 800 kHz, capped at 24/255 because an addressable part at
 full white draws more than the rest of the board put together.
 `status-led-onboard` drives the XIAO's built-in active-low channels (red P0.26,
-green P0.30, blue P0.06) on PWM1 at 160/255 — resistor-limited, so nothing to
-protect against. `status-led` enables both and is the default; enabling neither
+green P0.30, blue P0.06) on PWM1: 255/255 for a brief flash, 64/255 for a colour
+that stays lit. The PWM is switched off while the light is dark. `status-led` enables both and is the default; enabling neither
 gives `platform::NoIndicator`.
 
 **A production board that fits only the built-in LED should build
@@ -588,17 +588,17 @@ it rules out the next.
 | State | Colour |
 | ----- | ------ |
 | Booting | white, fast blink |
-| Advertising | blue, slow breathing |
-| Connected, idle | green, steady |
+| Advertising | blue, 100 ms flash every second |
+| Connected, idle | green, 100 ms flash every second |
 | Measuring | green → yellow → red; hue **and** brightness track the load |
 | Low battery | amber, double blink |
 | Fault | red, double blink |
 | Deep sleep | off |
 
 **Test mode is an overlay, not a state.** One magenta frame in every eight; the
-other seven show the state above. So a mocked board reads as *green pulsing* when
-connected and *magenta-pulsing blue* when advertising, and a production build shows
-the table unmodified.
+other seven show the state above. So a mocked board flickers magenta about four
+times a second between the green or blue flashes, and a production build shows the
+table unmodified.
 
 It used to force every non-measuring state to solid magenta. That made the mock
 unmistakable but erased the difference between **advertising** and **connected** —
@@ -610,7 +610,7 @@ fixed.
 
 The colour model lives in `crimpdeq_core::status` and is host-tested — including a
 test that no operational state can ever collide with the test-mode magenta.
-Brightness is capped at 24/255 by default (~2–3 mA); the LED is blanked before deep
+The external LED is capped at 24/255 (~2–3 mA); both are blanked before deep
 sleep, which is why "off" and "stranded in deep sleep" look the same.
 
 ## Building for production
@@ -798,11 +798,25 @@ default build is XIAO nRF52840 + HX711 + both status LEDs.
 
    Host tests 336 -> 338 in `crates/core`.
 
+10. **`claude/relaxed-maxwell-6t671r`** — battery life. All host-verified and
+    built, **none yet run on hardware**, and every saving is an estimate:
+
+    - **`perf(power)`** — the DC/DC converter (`REG1`) instead of the LDO.
+    - **`feat(ads1220)`** — `PSW` set, so a bridge returning through AIN3/REFN1 is
+      off whenever the converter is. Needs the wiring in
+      [`ads1220.md`](docs/hardware/ads1220.md); harmless without it.
+    - **`feat(measurement)`** — the sensor rests after 30 s with nothing to read
+      (`Policy::rest_sensor_after_ms`). ADS1220 only; `sensor::REST_AFTER_MS`
+      says why the others are not.
+    - **`feat(led)`** — waiting states flash instead of staying lit.
+
+    Host tests 338 -> 347 in `crates/core`.
+
 ## Current state, open defects and open questions
 
 Branch `refactor/controller-layers` carries the controller/application split and is
-pushed; `claude/latest-version-branch-giq541` adds step 9 on top. Host tests:
-**338** in `crates/core` plus **9** in
+pushed; `claude/latest-version-branch-giq541` adds step 9 on top, and
+`claude/relaxed-maxwell-6t671r` step 10. Host tests: **347** in `crates/core` plus **9** in
 `crates/layering`; all eighteen firmware configurations build and are clippy clean
 at `-D warnings`, and both bench binaries build (they did not, until now).
 
@@ -1002,7 +1016,7 @@ and the onboard channels light the colour they are asked for.
 
 ### The bench work this branch now needs
 
-All of steps 8 and 9 are host-verified only. In the order that unblocks the most:
+All of steps 8, 9 and 10 are host-verified only. In the order that unblocks the most:
 
 0. **A calibration round trip, and the battery draw.** Connect, add two
    calibration points, disconnect, power-cycle, and confirm `GetCalibration`
@@ -1024,8 +1038,13 @@ All of steps 8 and 9 are host-verified only. In the order that unblocks the most
    [`docs/hardware/ads1220.md`](docs/hardware/ads1220.md). Bring up at
    `ads-rate-90` first. `measure --seconds 10 --settle-ms 0` should report
    350.00 Hz, 21 samples/packet and a first timestamp of 1428 µs.
+   Then the resting bridge: connect, wait 30 s, and E+ to E− should drop from
+   ~3.3 V to ~0 V and come back when a run starts. Compare the zero just before a
+   rest and just after waking: a shift is the cell warming up, and says whether
+   30 s is the right wait. Measure battery current in both states.
 3. **Both lights, on the four feature combinations**, with `led-self-test` and
-   then an onboard-only firmware image.
+   then an onboard-only firmware image. Check that the onboard light is fully dark
+   between flashes: it is active low, and the pins are plain GPIO at that point.
 4. **That the battery read still does not disturb BLE.** It does not today —
    `Saadc::sample()` suspends on the END interrupt and the SAADC IRQ sits below
    MPSL's — but the LED busy-wait fix changes the only real spin in that path, so
