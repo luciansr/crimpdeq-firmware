@@ -25,8 +25,10 @@ Use these for power, battery-life and wiring questions instead of asking again:
   975 Ω** (E+ to E−, by multimeter, 2026-12-21; not recorded whether the wires were
   off the scale's board, which could make it read low). That is ~3.4 mA at 3.3 V.
   Wires, from a photo of the scale's board: red E+, black E−, blue and white the
-  signal pair, polarity not confirmed. The cell and board appear to be marked
-  WH-C07, so **the 150 kg rating still needs checking against the case label**.
+  signal pair, polarity not confirmed. The scale's box gives 0.2–150 kg, an
+  overload warning beyond 5% over capacity, 2.4–3.3 V operation, 0–40 °C, and says
+  to avoid impact or shock. The cell and board appear to be marked WH-C07; the box
+  says WH-C100 series.
 - **Status, 2026-12-21: nothing is soldered yet**, so no ADC is fitted and the
   wiring can still change. Update this line once the board is assembled.
 
