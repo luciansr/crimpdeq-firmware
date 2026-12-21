@@ -14,6 +14,18 @@ using the [Tindeq Progressor API].
 
 [Tindeq Progressor API]: https://tindeq.com/progressor_api/
 
+## The maintainer's hardware
+
+Use these for power, battery-life and wiring questions instead of asking again:
+
+- **ADC: ADS1220.** Not the default build, which is the HX711: build with
+  `sensor-ads1220` (see "Sensors").
+- **Battery: 400 mAh** single-cell LiPo.
+- **Load cell:** from a WeiHeng WH-C100 crane scale, 150 kg. Its bridge resistance
+  (E+ to E−) has not been measured.
+- **Status, 2026-12-21: nothing is soldered yet**, so no ADC is fitted and the
+  wiring can still change. Update this line once the board is assembled.
+
 ## Workspace layout
 
 This is a four-crate Cargo workspace, split into **controller** and **application**

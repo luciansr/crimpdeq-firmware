@@ -31,6 +31,17 @@ This branch targets the [Seeed Studio XIAO nRF52840](https://wiki.seeedstudio.co
 - Dimensions: 80 × 90 × 35 mm
 - Uses the [Tindeq Progressor API](https://tindeq.com/progressor_api/)
 
+## Hardware for this build
+
+| Part | Choice |
+| --- | --- |
+| Controller | Seeed Studio XIAO nRF52840 |
+| Load-cell ADC | ADS1220 (see the [wiring guide](docs/hardware/ads1220.md)) |
+| Load cell | From a WeiHeng WH-C100 crane scale, 150 kg |
+| Battery | Single-cell LiPo, 400 mAh |
+
+The board is not soldered yet, so no ADC is fitted. The default firmware image is for the HX711; this build needs the `sensor-ads1220` feature, as shown in the wiring guide.
+
 ## Building and Running the Firmware
 
 Install stable Rust with the `thumbv7em-none-eabihf` target, LLVM/libclang, and `probe-rs`. The default HX711 image drives both RGB indicators and builds with:
