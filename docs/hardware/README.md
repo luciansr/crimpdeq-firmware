@@ -18,6 +18,7 @@ This firmware target uses a Seeed Studio XIAO nRF52840 or XIAO nRF52840 Sense an
 | External RGB LED data | D6 | P1.11 |
 | Battery ADC | internal | P0.31 / AIN7_BAT |
 | Battery read enable | internal | P0.14, active low |
+| Charge current | internal | P0.13, low = 100 mA, floating = 50 mA |
 
 The HX711 and ADS1220 intentionally share D2/D3 because only one sensor is compiled into an image.
 
@@ -27,7 +28,7 @@ The external addressable RGB LED is powered from 3.3 V and GND and takes its dat
 
 ## Power and battery measurement
 
-Connect a protected single-cell LiPo to the battery pads with the polarity marked on the board. The XIAO provides charging over USB-C. Power load-cell ADC modules from 3.3 V so their logic levels remain safe for the nRF52840.
+Connect a protected single-cell LiPo to the battery pads with the polarity marked on the board. The XIAO provides charging over USB-C, and the firmware sets it to 100 mA, so use a pack of at least 100 mAh. 50 mA is the only other rate the board offers, and it is what applies whenever the firmware is not running, such as in the bootloader. Power load-cell ADC modules from 3.3 V so their logic levels remain safe for the nRF52840.
 
 Battery measurement uses the XIAO's built-in divider. The firmware holds P0.14 low while sampling P0.31; no external divider is needed. Seeed warns that P0.14 must be low when reading this input.
 

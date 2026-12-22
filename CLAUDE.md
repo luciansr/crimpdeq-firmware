@@ -20,7 +20,7 @@ Use these for power, battery-life and wiring questions instead of asking again:
 
 - **ADC: ADS1220.** Not the default build, which is the HX711: build with
   `sensor-ads1220` (see "Sensors").
-- **Battery: 600 mAh** single-cell LiPo.
+- **Battery: 600 mAh** single-cell LiPo, charged at 100 mA (P0.13 held low).
 - **Load cell:** from a WeiHeng WH-C100 crane scale, 150 kg. **Bridge resistance
   975 Ω** (E+ to E−, by multimeter, 2026-12-21; not recorded whether the wires were
   off the scale's board, which could make it read low). That is ~3.4 mA at 3.3 V.
@@ -814,6 +814,9 @@ default build is XIAO nRF52840 + HX711 + both status LEDs.
       (`Policy::rest_sensor_after_ms`). ADS1220 only; `sensor::REST_AFTER_MS`
       says why the others are not.
     - **`feat(led)`** — waiting states flash instead of staying lit.
+    - **`feat(power)`** — charge at 100 mA instead of the board's default 50 mA.
+      Not a saving, just a shorter charge. To check: battery current while
+      charging from below ~4 V, which should be about 100 mA.
 
     Host tests 338 -> 347 in `crates/core`.
 

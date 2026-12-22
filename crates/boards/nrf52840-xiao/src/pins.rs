@@ -22,8 +22,16 @@ macro_rules! battery_enable_pin {
         $p.P0_14
     };
 }
+/// Charge-current select for the built-in charger (HICHG). Low is 100 mA,
+/// floating is 50 mA.
+macro_rules! charge_current_pin {
+    ($p:expr) => {
+        $p.P0_13
+    };
+}
 pub(crate) use battery_enable_pin;
 pub(crate) use battery_gpio;
+pub(crate) use charge_current_pin;
 
 // HX711 on D3 (clock) and D2 (data), matching the two adjacent analog pads
 // used by the XIAO nRF52840 build.

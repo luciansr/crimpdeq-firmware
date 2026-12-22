@@ -114,6 +114,9 @@ pub struct BoardBattery {
     /// two microamps risks the pin the measurement depends on. The current is
     /// the documented price of the safe configuration.
     _enable: Output<'static>,
+    /// Holds the charger at 100 mA. Never read; dropping it would float the pin
+    /// and fall back to 50 mA.
+    _charge_current: Output<'static>,
 }
 
 impl BoardBattery {
@@ -157,11 +160,17 @@ impl BoardBattery {
     /// Low side of the divider, P0.31 to the P0.14 enable.
     const DIVIDER_LOW_OHMS: u32 = 510_000;
 
-    /// Take ownership of the ADC channel and the divider enable.
-    pub fn new(adc: Saadc<'static, 1>, enable: Output<'static>) -> Self {
+    /// Take ownership of the ADC channel, the divider enable and the charge
+    /// current select.
+    pub fn new(
+        adc: Saadc<'static, 1>,
+        enable: Output<'static>,
+        charge_current: Output<'static>,
+    ) -> Self {
         Self {
             adc,
             _enable: enable,
+            _charge_current: charge_current,
         }
     }
 }

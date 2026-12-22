@@ -633,7 +633,15 @@ impl Board {
         // reading — invisible, because an offset looks exactly like a battery
         // that is slightly more or less charged than it is.
         battery_adc.calibrate().await;
-        let battery = ports::BoardBattery::new(battery_adc, battery_enable);
+        // Charge at 100 mA rather than the 50 mA the board defaults to. Low puts
+        // a second resistor across the charger's current-setting one, so those
+        // are the only two rates. Needs a pack of at least 100 mAh.
+        let charge_current = embassy_nrf::gpio::Output::new(
+            pins::charge_current_pin!(peripherals),
+            embassy_nrf::gpio::Level::Low,
+            embassy_nrf::gpio::OutputDrive::Standard,
+        );
+        let battery = ports::BoardBattery::new(battery_adc, battery_enable, charge_current);
         usb_diag::set_stage(usb_diag::Stage::SensorsReady);
         diag!("boot: sensor and battery ADC initialized");
 
